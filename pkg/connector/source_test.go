@@ -626,7 +626,9 @@ func TestSource_Teardown_FastFlushCompletesWithinBoundedTimeout(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 
-	var logBuf bytes.Buffer
+	// Locked: Open's active-config flush (#3813) logs from the persister's
+	// goroutine while Open goes on logging.
+	var logBuf lockedBuffer
 	logger := log.New(zerolog.New(&logBuf))
 
 	db := &inmemory.DB{}
@@ -974,4 +976,23 @@ func expectSourceOpen(src *Source, sourceMock *mock.SourcePlugin) *builtin.InMem
 	})
 
 	return stream
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent writers, for tests whose
+// logger is shared by goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

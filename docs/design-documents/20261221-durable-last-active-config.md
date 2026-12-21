@@ -67,6 +67,14 @@ Configure -> lifecycle event -> LastActiveConfig committed -> plugin Open -> Run
 A crash before the commit repeats the event on the next start, but the plugin was never opened, so it has read
 nothing and the repeated "created" is still a first start. A crash after the commit cannot repeat it.
 
+The wait is bounded by `DefaultActiveConfigPersistTimeout` (30 s) as well as by Open's context, because Open holds
+the instance's write lock while it waits. The flush itself runs on a detached context, as `Teardown`'s does: it
+carries other connectors' writes, and a context that ends would fail theirs on a store that honours it
+(`TestSource_Teardown_CanceledCtxDoesNotFailSharedBatch`). The flush goroutine lives as long as the store's current
+flush, as in `WaitPendingWritesContext`, and a write that lands after Open gave up is consistent (see failure
+modes). `LastActiveConfig` is read and set in one `dataMu` critical section and put back only if nothing replaced it
+meanwhile.
+
 The write goes through the persister, not around it: the persister serializes flushes (`triggerFlush` waits for the
 running one), so an older snapshot of this instance can never land after the new one. The flush uses a detached
 context, as `Teardown` does, because it carries other connectors' writes too.
@@ -129,7 +137,8 @@ Rejected.
 | the write fails | Open fails with `connector.state_persist_failed`; plugin torn down unopened; memory put back; pipeline error recovery retries, delivering the event again before Open | pipeline `recovering`; runbook `connector-state-write-failures.md` |
 | Open's context ends while waiting | Open fails; the write may still land later, storing the config of an event that was delivered | the start error; next start delivers no event |
 | the store is slow | Open waits for one commit (and any flush already running) | start latency; `conduit_persister_commit_seconds` |
-| the store hangs | Open waits until its context ends, then fails as above (the flush runs in its own goroutine so the wait stays cancelable); every source's Ack is blocked by the same store anyway | the start error; the stalled persister |
+| the store hangs | Open waits at most `DefaultActiveConfigPersistTimeout` (30 s), or until its context ends, then fails with `connector.state_persist_failed` without opening the plugin. Open holds the instance's write lock while it waits (Stop and API plugin calls take it too), which is why the wait is bounded even when Open's context has no deadline | the start error; the stalled persister |
+| the write lands after the timeout | the store holds the config of an event that was delivered; memory was put back, so a retry in the same process repeats the event before Open and writes the same record; a restarted process reads it and delivers nothing | nothing; `TestSource_Open_ActiveConfigWaitTimesOut` |
 | other connectors queued in the same batch | flushed earlier than their timer | nothing; earlier durability only |
 | stored state of unknown type with no LastActiveConfig | Open refuses | `connector.lifecycle_state_unknown`, runbook `connector-lifecycle-state-unknown.md` |
 | backfilled source whose config changed since its position was written | no "updated" event: there is no previous config to send | the info log line at the backfill |
@@ -164,11 +173,13 @@ No new metric: a backfill happens once per connector, and a failure already stop
 
 - `tests/chaos`: `TestSIGKILL_AfterOpen_OnCreatedNotRedelivered` (fails on `main`: "created" delivered twice).
 - `pkg/connector/lifecycle_config_test.go`: durable before plugin Open (source "created" and "updated",
-  destination "created"), write failure retried on the next Open, ctx canceled during the wait, backfill, empty
-  position, unknown state type, the decision table, and the pre-v0.4.1 upgrade path.
+  destination "created"), write failure retried on the next Open, ctx canceled during the wait, the bounded wait
+  on a hung store, a concurrent writer under `-race`, backfill, empty position, unknown state type, the decision
+  table, and the pre-v0.4.1 upgrade path.
 - Guards (`// guard:`), each killed by `tools/guardmut`: `connector-source-lifecycle-config-durable-before-open`,
   `connector-destination-lifecycle-config-durable-before-open`, `connector-source-lifecycle-backfill-skips-created`,
-  `connector-source-lifecycle-unknown-state-fails-closed`, `connector-active-config-restored-on-failure`.
+  `connector-source-lifecycle-unknown-state-fails-closed`, `connector-active-config-restored-on-failure`,
+  `connector-active-config-wait-bounded`.
 
 ## Open questions
 

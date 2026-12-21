@@ -17,6 +17,8 @@ package connector
 import (
 	"context"
 	"fmt"
+	"maps"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -82,48 +84,97 @@ func sourceHasStoredProgress(inst *Instance) (bool, error) {
 	}
 }
 
+// DefaultActiveConfigPersistTimeout bounds how long Open waits for the
+// LastActiveConfig write before it gives up and fails without opening the
+// plugin. Open holds the instance's write lock while it waits, so the wait
+// must end even when Open's context has no deadline and the store hangs.
+const DefaultActiveConfigPersistTimeout = 30 * time.Second
+
 // persistActiveConfig makes the instance's current Config its
 // LastActiveConfig and returns once that write is committed to the store
 // (durable, see Persister.writeAttempt). On any failure, including ctx ending
-// first, it puts the previous LastActiveConfig back in memory and returns the
-// error, so the next Open in this process decides from what is stored, not
-// from a value that never reached the store.
+// first or the wait passing DefaultActiveConfigPersistTimeout (overridable per
+// instance with activeConfigPersistTimeout, for tests), it puts the previous
+// LastActiveConfig back in memory and returns a
+// CodeConnectorStatePersistFailed error, so the next Open in this process
+// decides from what is stored, not from a value that never reached the store.
 //
 // It must be called with the instance's write lock held and the connector not
 // running: nothing else may Persist this instance in between, because the
 // persister keeps one pending write per connector and a later Persist would
-// replace this one's callback.
+// replace this one's callback. Holding that lock is why the wait is bounded:
+// Stop and the API's plugin calls take it too.
 //
 // A failure leaves no partial state: the store holds either the previous
-// record or the whole new one. If ctx ends after the write was queued, the
-// write can still land later. That stores the LastActiveConfig of an event
-// that was delivered, which is the record the next start needs.
+// record or the whole new one. If the wait ends after the write was queued,
+// the write can still land later. That stores the LastActiveConfig of an
+// event that was delivered, which is the record the next start needs: the
+// next start in this process repeats the event (memory was put back) and
+// writes the same record again, and a restarted process reads it and
+// delivers nothing. Either way the plugin was never opened on this attempt.
 func (i *Instance) persistActiveConfig(ctx context.Context) error {
-	prev := i.LastActiveConfig
-	i.markConfigActive()
+	// Read the previous value and set the new one in one critical section, so
+	// both are ordered with every other writer and with Snapshot readers.
+	var prev, set Config
+	i.mutate(func() {
+		prev = i.LastActiveConfig
+		i.LastActiveConfig = i.Config
+		set = i.LastActiveConfig
+	})
+
+	timeout := i.activeConfigPersistTimeout
+	if timeout <= 0 {
+		timeout = DefaultActiveConfigPersistTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
 	done := make(chan error, 1) // buffered: the callback must never block the persister
 	err := i.persister.Persist(ctx, i, 1, func(err error) { done <- err })
 	if err == nil {
 		// A detached context, as Teardown and ConnectorStopped do: the flush
-		// carries other connectors' writes, and a canceled ctx must not fail
-		// them on a ctx-aware store. In its own goroutine because Flush waits,
-		// unconditionally, for a flush that is already running; on a stuck
-		// store ctx must still be able to end Open.
+		// carries other connectors' writes, and a canceled or timed-out ctx
+		// would fail theirs too on a ctx-aware store
+		// (TestSource_Teardown_CanceledCtxDoesNotFailSharedBatch). It runs in
+		// its own goroutine because Flush waits, unconditionally, for a flush
+		// that is already running; the timer below is what bounds Open. The
+		// goroutine lives only as long as the store's current flush does, as
+		// in WaitPendingWritesContext.
 		go i.persister.Flush(context.Background()) //nolint:gosec // the flush is the persister's shared background write; it must outlive ctx
 		select {
 		case err = <-done:
 		case <-ctx.Done():
 			err = ctx.Err()
+		case <-timer.C:
+			// Invariant 3 (#3813): fail closed, the plugin is not opened
+			// without the durable write.
+			// guard: connector-active-config-wait-bounded tests=^TestSource_Open_ActiveConfigWaitTimesOut$
+			err = context.DeadlineExceeded
 		}
 	}
 	if err != nil {
 		// Invariant 3 (#3813): memory must not claim a LastActiveConfig the
 		// store does not hold, or the next Open in this process skips the
-		// durable write and a crash after it repeats the "created" event.
+		// durable write and a crash after it repeats the "created" event. It
+		// is put back only if nothing else replaced it meanwhile.
 		// guard: connector-active-config-restored-on-failure tests=^TestSource_Open_ActiveConfigPersistFails_RetriesOnNextOpen$
-		i.mutate(func() { i.LastActiveConfig = prev })
-		return cerrors.Errorf("could not durably record the connector's active config before opening the plugin: %w", err)
+		i.mutate(func() {
+			if configEqual(i.LastActiveConfig, set) {
+				i.LastActiveConfig = prev
+			}
+		})
+		if _, ok := conduiterr.Get(err); ok {
+			return cerrors.Errorf("could not durably record the connector's active config before opening the plugin: %w", err)
+		}
+		ce := conduiterr.Wrap(CodeConnectorStatePersistFailed,
+			"could not durably record the connector's active config before opening the plugin: "+err.Error(), err)
+		ce.Suggestion = statePersistSuggestion
+		return ce
 	}
 	return nil
+}
+
+// configEqual reports whether a and b have the same name and settings.
+func configEqual(a, b Config) bool {
+	return a.Name == b.Name && maps.Equal(a.Settings, b.Settings) && (a.Settings == nil) == (b.Settings == nil)
 }

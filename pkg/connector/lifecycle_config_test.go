@@ -387,3 +387,94 @@ func TestDestination_Open_ActiveConfigDurableBeforePluginOpen(t *testing.T) {
 	is.NoErr(dest.Open(ctx))
 	is.NoErr(dest.Teardown(ctx))
 }
+
+// TestSource_Open_ActiveConfigWaitTimesOut: Open's ctx has no deadline and
+// the store hangs. Open holds the instance's write lock while it waits, so the
+// wait is bounded: Open fails with a coded error, the plugin is not opened and
+// memory is put back. The write landing after the timeout leaves the store
+// consistent: a restarted process reads the config of an event that was
+// delivered and delivers nothing.
+func TestSource_Open_ActiveConfigWaitTimesOut(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &blockingTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			close(db.release)
+		}
+	}
+	t.Cleanup(release)
+	persister := newLifecycleTestPersister(db)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
+	src.Instance.activeConfigPersistTimeout = 100 * time.Millisecond
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+	// No Open: the plugin must not be opened without the durable write.
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	openErr := make(chan error, 1)
+	go func() { openErr <- src.Open(ctx) }()
+	var err error
+	select {
+	case err = <-openErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open did not return on a hung store: the wait for the active config write is unbounded")
+	}
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+	is.True(cerrors.Is(err, context.DeadlineExceeded))
+	is.Equal(src.Instance.LastActiveConfig, Config{})
+
+	release()
+	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+
+	// A restarted process: the late write is read back and no event is due.
+	inst, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+	is.NoErr(err)
+	is.Equal(inst.LastActiveConfig, src.Instance.Config)
+}
+
+// TestInstance_PersistActiveConfig_ConcurrentWriter runs persistActiveConfig,
+// on both its success and its failure (put back) paths, while another
+// goroutine writes LastActiveConfig through mutate and reads it through
+// Snapshot. Under -race (the test job's default) it fails if
+// persistActiveConfig reads or writes LastActiveConfig outside dataMu.
+func TestInstance_PersistActiveConfig_ConcurrentWriter(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &faultyStoreDB{DB: &inmemory.DB{}, failID: "race-conn", setErr: cerrors.New("injected store failure")}
+	inst := &Instance{
+		ID:     "race-conn",
+		Type:   TypeSource,
+		Config: Config{Name: "race-conn", Settings: map[string]string{"k": "v"}},
+	}
+	inst.Init(log.Nop(), newLifecycleTestPersister(db))
+
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			inst.mutate(func() { inst.LastActiveConfig = Config{Name: "other", Settings: map[string]string{"k": "w"}} })
+			_ = inst.Snapshot()
+		}
+	}()
+
+	for n := range 20 {
+		db.setArmed.Store(n%2 == 0) // alternate the failure (put back) and success paths
+		err := inst.persistActiveConfig(ctx)
+		is.Equal(err != nil, n%2 == 0)
+	}
+	close(stop)
+	<-writerDone
+}

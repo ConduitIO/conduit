@@ -109,6 +109,10 @@ type Instance struct {
 	// A process restart therefore loads the instance without it.
 	deleteHookRan bool
 
+	// activeConfigPersistTimeout overrides DefaultActiveConfigPersistTimeout
+	// for tests; 0 means the default. See persistActiveConfig.
+	activeConfigPersistTimeout time.Duration
+
 	sync.RWMutex
 }
 
