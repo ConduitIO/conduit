@@ -413,9 +413,9 @@ the operator policy only.
        hour. Nothing is stored between runs.
      - **CI runs, and a human still merges.** A PR opened by an App installation token triggers `pull_request`
        workflows normally, so index-CI runs and the required `validate` check reports on the PR head. The ruleset
-       requires one approving review. GitHub does not count an approval from a PR's author, and the App is the author
-       of every intake PR, so the App cannot approve its own PRs. The App is not a bypass actor, so it cannot merge
-       one either. Every intake PR therefore needs a human to approve and merge it, or the admin to merge it after
+       requires one approving review, from a code owner (DeVaris, for `/index/`), approving the most recent push. The
+       App is not a code owner, it is the author of every intake PR (an author's approval does not count), and it made
+       the last push, so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either. Every intake PR therefore needs a human to approve and merge it, or the admin to merge it after
        reading it. Implementation check: before the first wave, open a test intake PR, have the App submit an approving
        review, and confirm the ruleset still reports the PR as unmergeable. Record the result in the implementation
        PR.
@@ -426,7 +426,9 @@ the operator policy only.
        - open and update registry PRs, and push non-`main` branches of the registry;
        - dispatch, re-run or cancel labs-acceptance workflow runs.
 
-       It cannot merge or approve a registry PR (the ruleset, and the author rule), cannot push `main`, and cannot
+       A leaked key can open PRs but cannot approve or merge them: the App is not a code owner, not a bypass actor,
+       and cannot give the last-push approval on a branch it pushed, and any push it makes after a human approval
+       dismisses that approval. It cannot push `main`, and cannot
        change what installs: clients verify the index against the root keys, which neither the App nor any workflow
        holds. Response: delete the key in the App settings (it stops working at once), suspend the installation if
        needed, close the PRs and branches it opened, and check labs-acceptance results bound during the window (a
@@ -461,15 +463,25 @@ the operator policy only.
      `labs-intake.yml` has a green history, `ci/labs-intake.yaml` admits ConduitIO repositories too, and that token is
      removed, so there is one path to maintain. Publishers outside both orgs can be admitted the same way: intake needs
      nothing from them but public releases.
-   - **Registry repository protection** (applied by DeVaris, 2026-12-20; this is the premise the flow relies on):
-     - the ruleset on `main` requires one approving review;
-     - its bypass actors are the repository admin role (DeVaris, the solo-maintainer merge path) and the deploy key
-       that `index-sign` uses to push the signed index;
+   - **Registry repository protection** (tightened with DeVaris's approval on 2026-12-20; this is the premise the flow
+     relies on). Read from the API on 2026-12-20 (`gh api repos/ConduitIO/conduit-connector-registry/rulesets/25118147`
+     and `.github/CODEOWNERS` at registry #166, 39a3c5e):
+     - the ruleset `main: require pull requests` (active, on the default branch) requires a pull request with
+       **one approving review**, **review from a code owner**, **approval of the most recent push** by someone other
+       than its pusher, and **dismissal of stale approvals** when new commits are pushed; it also blocks deletion and
+       non-fast-forward pushes and requires the status checks;
+     - `.github/CODEOWNERS` makes `@devarismeroxa` the owner of `/index/`, `/.github/` and `/cmd/`, so every intake
+       PR (it changes `/index/`) needs DeVaris's review;
+     - its bypass actors are the deploy key that `index-sign` uses to push the signed index, and the repository admin
+       role (DeVaris, the solo-maintainer merge path);
      - default workflow permissions are `read`, and GitHub Actions cannot approve pull requests;
      - every registry workflow declares explicit `permissions:`.
 
-     So the intake App can open and update PRs, but it cannot approve or merge one, and a PR it opens reaches `main`
-     only through a human review or an admin bypass. The deploy key is the remaining path to `main` without a review.
+     So the intake App can open and update PRs, but it cannot approve or merge one: it is not a code owner, its own
+     approval of a PR it authored does not count, the last push to an intake branch is always the App's so an approval
+     must come from someone else after it, a push after an approval dismisses that approval, and the App is not a
+     bypass actor. A PR it opens reaches `main` only through DeVaris's code-owner review or an admin bypass. The deploy
+     key is the remaining path to `main` without a review.
      It is held only by `index-sign`, and `index-sign` pushes only the signed index it builds from an already-merged
      `main`. `index-sign`'s deploy-key push was checked after the ruleset change and still works.
    - **When the bar fails.** No registry PR is opened. The intake run writes a job summary listing each check with its
