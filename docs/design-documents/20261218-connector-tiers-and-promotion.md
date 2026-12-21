@@ -411,14 +411,14 @@ the operator policy only.
      - **Short-lived tokens.** Each run mints an installation token at the start (`actions/create-github-app-token`,
        pinned by SHA). The token is scoped to the two repositories and the permissions above, and it expires after one
        hour. Nothing is stored between runs.
-     - **CI runs, and a human still merges.** A PR opened by an App installation token triggers `pull_request`
-       workflows normally, so index-CI runs and the required `validate` check reports on the PR head. The ruleset
-       requires one approving review, from a code owner (DeVaris, for `/index/`), approving the most recent push. The
-       App is not a code owner, it is the author of every intake PR (an author's approval does not count), and it made
-       the last push, so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either.
-       Every intake PR therefore needs DeVaris to approve and merge it, or the admin to merge it after reading it. Implementation check: before the first wave, open a test intake PR, have the App submit an approving
-       review, and confirm the ruleset still reports the PR as unmergeable. Record the result in the implementation
-       PR.
+     - **CI runs, and a human still merges.** A PR opened by an App installation token triggers `pull_request` workflows
+       normally, so index-CI runs and the required `validate` check reports on the PR head. The ruleset requires one
+       approving review, from a code owner (DeVaris, for `/index/`), approving the most recent push. The App is not a
+       code owner, it is the author of every intake PR (an author's approval does not count), and it made the last push,
+       so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either. Every intake PR
+       therefore needs DeVaris to approve and merge it, or the admin to merge it after reading it. Implementation check:
+       before the first wave, open a test intake PR, have the App submit an approving review, and confirm the ruleset
+       still reports the PR as unmergeable. Record the result in the implementation PR.
      - **Key rotation.** Rotate quarterly, and at once on suspicion. In the App settings, generate a new key, replace
        the environment secret, run `labs-intake.yml` once by `workflow_dispatch` to confirm it, then delete the old key.
        GitHub allows several active keys, so there is no gap.
