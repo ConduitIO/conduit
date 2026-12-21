@@ -506,3 +506,58 @@ func TestSource_Open_NoSettingsWithPosition_WritesNothing(t *testing.T) {
 	is.NoErr(src.Open(ctx))
 	is.NoErr(src.Teardown(ctx))
 }
+
+// TestSource_Open_NilSettingsUnknownStateType_Refuses: the stored state is
+// checked even for a source whose Config has no settings map (which gets no
+// lifecycle event and no backfill). Open refuses with a coded error before
+// the plugin opens.
+func TestSource_Open_NilSettingsUnknownStateType_Refuses(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(&inmemory.DB{}))
+	src.Instance.Config.Settings = nil
+	src.Instance.State = DestinationState{}
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Open panicked on an unknown stored state type: %v", r)
+			}
+		}()
+		err = src.Open(ctx)
+	}()
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorLifecycleStateUnknown.String())
+}
+
+// TestSource_Open_UnknownStateType_DoesNotPanic: a source that already has a
+// LastActiveConfig (so no lifecycle decision is made) but stored state of an
+// unknown type. Open must refuse with a coded error before the plugin opens;
+// it used to panic on the type assertion in state().
+func TestSource_Open_UnknownStateType_DoesNotPanic(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(&inmemory.DB{}))
+	src.Instance.LastActiveConfig = src.Instance.Config
+	src.Instance.State = DestinationState{}
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	// No Open: the plugin must not start from a position that was not read.
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Open panicked on an unknown stored state type: %v", r)
+			}
+		}()
+		err = src.Open(ctx)
+	}()
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorLifecycleStateUnknown.String())
+}

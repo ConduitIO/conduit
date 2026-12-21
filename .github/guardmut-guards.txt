@@ -49,6 +49,7 @@ connector-source-delete-hook-marks-instance
 connector-source-lifecycle-backfill-skips-created
 connector-source-lifecycle-config-durable-before-open
 connector-source-lifecycle-unknown-state-fails-closed
+connector-source-open-refuses-unknown-state
 connector-update-rollback-restore-config
 cutover-adopt-exact
 cutover-captured-tables-equal

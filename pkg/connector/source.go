@@ -1285,12 +1285,11 @@ func (s *Source) preparePluginCall() (func(), error) {
 	return s.wg.Done, nil
 }
 
-// state returns the SourceState for this connector.
-func (s *Source) state() SourceState {
-	if s.Instance.State != nil {
-		return s.Instance.State.(SourceState)
-	}
-	return SourceState{}
+// state returns the SourceState for this connector, or a
+// CodeConnectorLifecycleStateUnknown error when the stored state is of another
+// type (see sourceStateOf).
+func (s *Source) state() (SourceState, error) {
+	return sourceStateOf(s.Instance)
 }
 
 func (s *Source) configure(ctx context.Context) error {
@@ -1308,8 +1307,16 @@ func (s *Source) configure(ctx context.Context) error {
 
 func (s *Source) open(ctx context.Context) error {
 	s.Instance.logger.Trace(ctx).Msg("opening source connector plugin")
-	_, err := s.plugin.Open(ctx, pconnector.SourceOpenRequest{
-		Position: s.state().Position,
+	st, err := s.state()
+	// Invariant 2 (#3813): the plugin is opened only at a position read from
+	// a SourceState; any other stored type refuses the start with a coded
+	// error, never a panic and never a start from no position.
+	// guard: connector-source-open-refuses-unknown-state tests=^TestSource_Open_UnknownStateType_DoesNotPanic$
+	if err != nil {
+		return err
+	}
+	_, err = s.plugin.Open(ctx, pconnector.SourceOpenRequest{
+		Position: st.Position,
 	})
 	if err != nil {
 		return cerrors.Errorf("could not open source connector plugin: %w", s.Instance.redactError(err))
@@ -1345,7 +1352,9 @@ func (s *Source) run(ctx context.Context) error {
 // nil configs), so it is neither backfilled nor written here.
 func (s *Source) activateConfig(ctx context.Context) error {
 	backfill := false
-	if s.Instance.LastActiveConfig.Settings == nil && s.Instance.Config.Settings != nil {
+	if s.Instance.LastActiveConfig.Settings == nil {
+		// The state is checked whatever the settings are; only the backfill
+		// (and, in triggerLifecycleEvent, the event) depends on them.
 		existing, err := sourceHasStoredProgress(s.Instance)
 		// Invariant 3 (#3813): state that cannot be read as a position
 		// refuses the start; guessing "new" would deliver "created" to a
@@ -1354,7 +1363,7 @@ func (s *Source) activateConfig(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		backfill = existing
+		backfill = existing && s.Instance.Config.Settings != nil
 	}
 
 	// Invariant 3 (#3813): a source that already holds a position is not

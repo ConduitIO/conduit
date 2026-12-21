@@ -46,12 +46,39 @@ import (
 //     event; LastActiveConfig is backfilled with the current config instead
 //     (sourceHasStoredProgress decides; see there).
 
-// CodeConnectorLifecycleStateUnknown is raised when a source with no
-// LastActiveConfig holds stored state of a type Conduit does not know, so
-// Open cannot tell whether the connector is new (and its plugin gets the
-// "created" lifecycle event) or already ran (and must not). Open refuses to
-// start the connector instead of guessing (#3813).
+// CodeConnectorLifecycleStateUnknown is raised when a source's stored state is
+// not a source position Conduit can read. Open cannot tell whether the
+// connector is new (its plugin gets the "created" lifecycle event) or already
+// ran (it must not), nor where to open the plugin, so it refuses to start the
+// connector instead of guessing or panicking (#3813).
 var CodeConnectorLifecycleStateUnknown = conduiterr.Register("connector.lifecycle_state_unknown", codes.FailedPrecondition)
+
+// sourceStateOf returns the source's stored state as a SourceState: the zero
+// value when there is none, and a CodeConnectorLifecycleStateUnknown error for
+// any type that is not a SourceState (fail closed: never a guess, never a
+// panic on a type assertion).
+func sourceStateOf(inst *Instance) (SourceState, error) {
+	switch st := inst.State.(type) {
+	case nil:
+		return SourceState{}, nil
+	case SourceState:
+		return st, nil
+	case *SourceState:
+		if st == nil {
+			return SourceState{}, nil
+		}
+		return *st, nil
+	default:
+		ce := conduiterr.New(CodeConnectorLifecycleStateUnknown, fmt.Sprintf(
+			"source connector %q (plugin %q, pipeline %q) has stored state of unknown type %T; "+
+				"cannot tell whether it is new or already ran, or where to resume it, refusing to start it",
+			inst.ID, inst.Plugin, inst.PipelineID, inst.State,
+		))
+		ce.Suggestion = "see docs/operations/connector-lifecycle-state-unknown.md; the stored state was not written by this " +
+			"version of Conduit, so check the store for corruption or a downgrade before deleting and recreating the connector"
+		return SourceState{}, ce
+	}
+}
 
 // sourceHasStoredProgress reports whether a source's stored state shows it
 // already ran: it holds a non-empty position. It is the rule Open uses for a
@@ -63,25 +90,13 @@ var CodeConnectorLifecycleStateUnknown = conduiterr.Register("connector.lifecycl
 // SourceState with an empty position, means the plugin is opened with no
 // position, which is what a new connector sees, so the "created" event is
 // consistent with what the plugin does next. Any other state type cannot be
-// decided and is an error (fail closed, never a guess).
+// decided and is an error (sourceStateOf).
 func sourceHasStoredProgress(inst *Instance) (bool, error) {
-	switch st := inst.State.(type) {
-	case nil:
-		return false, nil
-	case SourceState:
-		return len(st.Position) > 0, nil
-	case *SourceState:
-		return st != nil && len(st.Position) > 0, nil
-	default:
-		ce := conduiterr.New(CodeConnectorLifecycleStateUnknown, fmt.Sprintf(
-			"source connector %q (plugin %q, pipeline %q) has no last active config and stored state of unknown type %T; "+
-				"cannot tell whether it is new or already ran, refusing to start it",
-			inst.ID, inst.Plugin, inst.PipelineID, inst.State,
-		))
-		ce.Suggestion = "see docs/operations/connector-lifecycle-state-unknown.md; the stored state was not written by this " +
-			"version of Conduit, so check the store for corruption or a downgrade before deleting and recreating the connector"
-		return false, ce
+	st, err := sourceStateOf(inst)
+	if err != nil {
+		return false, err
 	}
+	return len(st.Position) > 0, nil
 }
 
 // DefaultActiveConfigPersistTimeout bounds how long Open waits for the

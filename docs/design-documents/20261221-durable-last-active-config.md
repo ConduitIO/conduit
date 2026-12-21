@@ -94,7 +94,9 @@ When a source has no LastActiveConfig, Open looks at its stored state before del
 | anything else | refuse with `connector.lifecycle_state_unknown` | cannot tell; never guess |
 
 A source whose Config has no settings map gets no lifecycle event at all (both configs are nil), so there is no event
-to replace and nothing is backfilled or written for it.
+to replace and nothing is backfilled or written for it. Its stored state is still checked: an unknown type refuses the
+start whatever the settings are. The plugin is also opened only at a position read from a `SourceState`; reading the
+position no longer asserts the type (which panicked the engine on any other type) and refuses with the same code.
 
 The rule is "the plugin will open with a position" because that is the question a connector's first-start logic
 asks, and the engine knows the answer exactly. It is the same test provisioning uses to decide whether a plan
@@ -182,7 +184,7 @@ No new metric: a backfill happens once per connector, and a failure already stop
 - Guards (`// guard:`), each killed by `tools/guardmut`: `connector-source-lifecycle-config-durable-before-open`,
   `connector-destination-lifecycle-config-durable-before-open`, `connector-source-lifecycle-backfill-skips-created`,
   `connector-source-lifecycle-unknown-state-fails-closed`, `connector-active-config-restored-on-failure`,
-  `connector-active-config-wait-bounded`.
+  `connector-active-config-wait-bounded`, `connector-source-open-refuses-unknown-state`.
 
 ## Open questions
 
