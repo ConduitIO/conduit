@@ -168,17 +168,18 @@ B3 rules (decided 2026-12-18):
   # traces are hamba's init and a sync.Pool edge from json.Marshal. No upstream fix (pulsar-client-go v0.21.0
   # pins hamba v2.29.0). Re-assess when the connector starts using Pulsar schemas or TableView.
   # Tracking: conduitio-labs/conduit-connector-pulsar#95
-  # expires-when: Schema:, GetSchemaValue, TableView
+  # expires-when: \bSchema\s*[:=], GetSchemaValue, TableView
   GO-2026-5046
   GO-2026-5047
   GO-2026-5048
   ```
 
   The baseline expires on its own trigger. Each baseline entry may carry an `expires-when:` line, a list of
-  identifiers that must not appear in the connector's Go source. The weekly re-check (section 6, item 4) checks out the
-  newest listed tag, and if any identifier appears outside test files, it fails B3 for that version and opens a
-  `registry-gate` issue naming the entry. For pulsar the line is
-  `expires-when: Schema:, GetSchemaValue, TableView`. So adding schema or TableView use turns B3 red at the next weekly
+  patterns (regular expressions) that must not match the connector's Go source. The weekly re-check (section 6,
+  item 4) checks out the newest listed tag, and if any pattern matches outside test files, it fails B3 for that
+  version and opens a `registry-gate` issue naming the entry. For pulsar the line is
+  `expires-when: \bSchema\s*[:=], GetSchemaValue, TableView`. The first pattern matches a struct-literal field
+  (`Schema: x`) and an assignment (`opts.Schema = x`). So adding schema or TableView use turns B3 red at the next weekly
   run, without relying on a reviewer to remember, until upstream ships a fix or the entry is re-justified in a reviewed
   registry PR.
 
@@ -371,6 +372,11 @@ the operator policy only.
    - A labs-acceptance workflow, `entry-gate.yml`, adds B1, B3 and B4 to the acceptance run. The registry's intake
      workflow (item 5) triggers it for each new release it finds, and it also runs nightly. No connector repository
      triggers it, because none holds a credential that could.
+   - **`entry-gate.yml` validates its inputs before it does anything else.** It accepts a repository only if it is
+     listed in the labs-acceptance manifest, and a commit only if it is exactly 40 lowercase hex characters and is
+     reachable from a release tag of that repository. Anything else fails the run before any checkout, with a coded
+     error that names the input and not its value. Inputs reach steps through `env:`, never by interpolation. A leaked
+     intake key can therefore dispatch the gate only for listed repositories and real release commits.
    - The intake workflow waits for its result before it marks the registry PR ready.
 4. **The weekly re-check.** A scheduled workflow in the registry repository runs B3 against every non-yanked version of
    every listed name, and B4 against the newest, and hands failures to the `delist-bot` (section 4). A merged change to
@@ -408,9 +414,10 @@ the operator policy only.
        declares that environment, so no other workflow and no PR branch can read the key. A required-reviewer rule on
        the environment would stop the scheduled runs from proceeding unattended, so the branch restriction is the
        control. Approval happens on the PRs instead (below).
-     - **Short-lived tokens.** Each run mints an installation token at the start (`actions/create-github-app-token`,
-       pinned by SHA). The token is scoped to the two repositories and the permissions above, and it expires after one
-       hour. Nothing is stored between runs.
+     - **Short-lived tokens, one per step.** Each run mints two installation tokens (`actions/create-github-app-token`,
+       pinned by SHA), each with `repositories:` and `permission-*` inputs: a registry-only token with `contents` and
+       `pull_requests` for the PR steps, and a labs-acceptance-only token with `actions` for the dispatch. No step holds
+       a token that reaches both repositories. Each token expires after one hour. Nothing is stored between runs.
      - **CI runs, and a human still merges.** A PR opened by an App installation token triggers `pull_request` workflows
        normally, so index-CI runs and the required `validate` check reports on the PR head. The ruleset requires one
        approving review, from a code owner (DeVaris, for `/index/`), approving the most recent push. The App is not a
@@ -418,17 +425,25 @@ the operator policy only.
        so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either. Every intake PR
        therefore needs DeVaris to approve and merge it, or a member of `registry-maintainers` to merge it after reading
        it. Implementation check: before the first wave, open a test intake PR, have the App submit an approving review,
-       and confirm the ruleset still reports the PR as unmergeable. Record the result in the implementation PR.
+       and confirm the ruleset still reports the PR as unmergeable. Repeat it for a PR authored by another identity that
+       touches only `ci/`, so the check covers the `*` CODEOWNERS line and not only `/index/`. Record both results in
+       the implementation PR.
      - **Key rotation.** Rotate quarterly, and at once on suspicion. In the App settings, generate a new key, replace
        the environment secret, run `labs-intake.yml` once by `workflow_dispatch` to confirm it, then delete the old key.
        GitHub allows several active keys, so there is no gap.
      - **If the key leaks.** The holder can do what the permissions allow and no more:
        - open and update registry PRs, and push non-`main` branches of the registry;
-       - dispatch, re-run or cancel labs-acceptance workflow runs.
+       - dispatch, re-run or cancel labs-acceptance workflow runs. `actions: write` also allows disabling
+         labs-acceptance workflows and deleting its runs, logs, artifacts and caches, so a leaked key could silence the matrix and the
+         entry gate. The weekly re-check detects that (failure mode 13): a listed name with no bound `entry-gate.yml`
+         result newer than 3 days, or with `entry-gate.yml` or the nightly workflow disabled, fails the re-check.
 
-       A leaked key can open PRs but cannot approve or merge them: the App is not a code owner, not a bypass actor,
-       and cannot give the last-push approval on a branch it pushed, and any push it makes after a human approval
-       dismisses that approval. It cannot push `main`, and cannot
+       A leaked key can open PRs but cannot approve or merge them. The control behind that is the registry's
+       CODEOWNERS catch-all, `*  @devarismeroxa` (registry #167, f1adeb1): it makes DeVaris the owner of every path, so
+       a PR that touches only `ci/` (a manifest or a govulncheck baseline) needs his review as well as one that touches
+       `/index/`. Dropping that line would let such a PR merge without him, so the doc names it. The App is also not
+       a code owner or a bypass actor, it cannot give the last-push approval on a branch it pushed, and any push it
+       makes after a human approval dismisses that approval. It cannot push `main`, and cannot
        change what installs: clients verify the index against the root keys, which neither the App nor any workflow
        holds. Response: delete the key in the App settings (it stops working at once), suspend the installation if
        needed, close the PRs and branches it opened, and check labs-acceptance results bound during the window (a
@@ -465,13 +480,14 @@ the operator policy only.
      nothing from them but public releases.
    - **Registry repository protection** (tightened with DeVaris's approval on 2026-12-20; this is the premise the flow
      relies on). Read from the API on 2026-12-20 (`gh api repos/ConduitIO/conduit-connector-registry/rulesets/25118147`
-     and `.github/CODEOWNERS` at registry #166, 39a3c5e):
+     and `.github/CODEOWNERS` at registry #167, f1adeb1, which extends #166, 39a3c5e):
      - the ruleset `main: require pull requests` (active, on the default branch) requires a pull request with
        **one approving review**, **review from a code owner**, **approval of the most recent push** by someone other
        than its pusher, and **dismissal of stale approvals** when new commits are pushed; it also blocks deletion and
        non-fast-forward pushes and requires the status checks;
-     - `.github/CODEOWNERS` makes `@devarismeroxa` the owner of `/index/`, `/.github/` and `/cmd/`, so every intake
-       PR (it changes `/index/`) needs DeVaris's review;
+     - `.github/CODEOWNERS` makes `@devarismeroxa` the owner of every path (`*`), with explicit lines for `/index/`,
+       `/.github/` and `/cmd/`, so every intake PR needs DeVaris's review, including one that touches only `ci/`. The
+       `*` line is the control that makes that true, and the pre-wave check covers it;
      - its bypass actors are the deploy key that `index-sign` uses to push the signed index (`registry-sign-deploy`)
        and the team `ConduitIO/registry-maintainers` (id 21268224; privacy `closed`; its only member is
        `devarismeroxa`; it has admin on the repository). This is the solo-maintainer merge path. Before 2026-12-20 the
@@ -630,13 +646,16 @@ Approved by DeVaris on 2026-12-18 as part of this design.
 
 **Design:**
 
-1. **`conduit connectors search [query] [--tier certified|community] [--json]`.**
+1. **`conduit connectors search [query] [--tier certified|community] [--all] [--json]`.**
    - It reads the signed index through the same fetch-and-verify path as `install`, including `--index-url`,
      `--index-file` and `--max-staleness`. Nothing is shown from an index that did not verify.
    - Each result shows name, tier, latest installable version, description and the exact install command
      (`conduit connectors install <name>`). Flagged entries show their standing.
    - An empty query lists every listed name.
-   - Matching is on name and description, ranked by `pkg/foundation/fuzzymatch`.
+   - Matching is on name and description, ranked by `pkg/foundation/fuzzymatch`. An exact name match ranks first,
+     then a name prefix match, then other name matches, then description matches. A description match never ranks
+     above a name match, which limits description stuffing.
+   - `--all` also lists delisted names (every version yanked), as delisted, with the reason and no install command.
    - **Error codes:** the existing index codes are reused (`registry.index_unreachable`, `registry.index_integrity`,
      `registry.trust_anchor_expired`, `registry.index_stale`, `registry.index_rollback`), and an unknown `--tier`
      value is `cli.invalid_flag_value`. No match is not an error: exit 0, an empty list, and `"results": []` with
@@ -792,7 +811,8 @@ gains nothing for discovery: everything search shows is already in the index (na
     listed: the failure is a delay, not an admission. Intake is idempotent per tag. Each run compares every listed
     repository's releases with the index and the open intake PRs, so a release missed by one run is picked up by the
     next. A release older than 7 days with no PR and no `registry-gate` issue fails the weekly re-check, so a broken
-    intake cannot stay silent.
+    intake cannot stay silent. The same re-check fails when `entry-gate.yml` or its nightly run in labs-acceptance is
+    disabled, or when a listed name has no bound result newer than 3 days.
 14. **Intake opens a PR for a forged or replaced release.** Intake verifies signatures and provenance against the
     identity pinned for that repository before it opens anything. A release that fails is reported in a
     `registry-gate` issue and gets no PR. A PR that is opened still needs a human review to merge.
