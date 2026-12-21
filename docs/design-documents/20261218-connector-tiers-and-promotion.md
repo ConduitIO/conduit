@@ -416,7 +416,7 @@ the operator policy only.
        approving review, from a code owner (DeVaris, for `/index/`), approving the most recent push. The App is not a
        code owner, it is the author of every intake PR (an author's approval does not count), and it made the last push,
        so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either. Every intake PR
-       therefore needs DeVaris to approve and merge it, or the admin to merge it after reading it. Implementation check:
+       therefore needs DeVaris to approve and merge it, or a member of `registry-maintainers` to merge it after reading it. Implementation check:
        before the first wave, open a test intake PR, have the App submit an approving review, and confirm the ruleset
        still reports the PR as unmergeable. Record the result in the implementation PR.
      - **Key rotation.** Rotate quarterly, and at once on suspicion. In the App settings, generate a new key, replace
@@ -472,16 +472,23 @@ the operator policy only.
        non-fast-forward pushes and requires the status checks;
      - `.github/CODEOWNERS` makes `@devarismeroxa` the owner of `/index/`, `/.github/` and `/cmd/`, so every intake
        PR (it changes `/index/`) needs DeVaris's review;
-     - its bypass actors are the deploy key that `index-sign` uses to push the signed index, and the repository admin
-       role (DeVaris, the solo-maintainer merge path);
+     - its bypass actors are the deploy key that `index-sign` uses to push the signed index (`registry-sign-deploy`)
+       and the team `ConduitIO/registry-maintainers` (id 21268224; privacy `closed`; its only member is
+       `devarismeroxa`; it has admin on the repository). This is the solo-maintainer merge path. Before 2026-12-20 the
+       bypass was the whole repository admin role (RepositoryRole 5), so anyone made an admin could bypass the ruleset;
+       it was replaced (option A) so that bypass follows a named list of people. The team is `closed` because GitHub
+       refused a `secret` team as a bypass actor (`Actor registry-maintainers team must be part of the ruleset source
+       or owner organization`) and accepted a closed one. A closed team is visible to every organization member. Its
+       membership is the list of who can bypass, so a new member is a security decision, taken with DeVaris's
+       approval. The rules did not change: the ruleset was read before and after and differs only in the bypass actors;
      - default workflow permissions are `read`, and GitHub Actions cannot approve pull requests;
      - every registry workflow declares explicit `permissions:`.
 
      So the intake App can open and update PRs, but it cannot approve or merge one: it is not a code owner, its own
      approval of a PR it authored does not count, the last push to an intake branch is always the App's so an approval
      must come from someone else after it, a push after an approval dismisses that approval, and the App is not a
-     bypass actor. A PR it opens reaches `main` only through DeVaris's code-owner review or an admin bypass. The deploy
-     key is the remaining path to `main` without a review.
+     bypass actor. A PR it opens reaches `main` only through DeVaris's code-owner review or a bypass by a
+     `registry-maintainers` member. The deploy key is the remaining path to `main` without a review.
      It is held only by `index-sign`, and `index-sign` pushes only the signed index it builds from an already-merged
      `main`. `index-sign`'s deploy-key push was checked after the ruleset change and still works.
    - **When the bar fails.** No registry PR is opened. The intake run writes a job summary listing each check with its
@@ -792,7 +799,7 @@ gains nothing for discovery: everything search shows is already in the index (na
 15. **A typosquatted name.** `install` installs exact names only and only prints suggestions, so a look-alike name
     installs only if someone types it.
 
-16. **An intake PR has no index-CI result.** It is not mergeable: `validate` is required. It is never admin-bypassed,
+16. **An intake PR has no index-CI result.** It is not mergeable: `validate` is required. It is never merged by bypass,
     because index-CI is the authoritative re-check. Intake re-runs index-CI by pushing an empty commit to the PR branch
     on its next run, and the `registry-gate` issue lists PRs that have waited more than a day.
 17. **The App is uninstalled, its key is deleted or rotated away, or the token cannot be minted.** The intake run fails
