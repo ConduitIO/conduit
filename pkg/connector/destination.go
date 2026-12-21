@@ -154,6 +154,11 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 
 	// TODO add proper support for lifecycle events to DLQs (see https://github.com/ConduitIO/conduit/issues/1016#issuecomment-1535119773)
 	if d.Instance.ProvisionedBy != ProvisionTypeDLQ {
+		// Invariant 3 (#3813): see Source.activateConfig.
+		// guard: connector-destination-refuses-pending-active-config tests=^TestDestination_Open_RefusedWhileActiveConfigWritePending$
+		if err = d.Instance.checkActiveConfigWrite(); err != nil {
+			return err
+		}
 		var lifecycleEventTriggered bool
 		lifecycleEventTriggered, err = d.triggerLifecycleEvent(ctx, d.Instance.LastActiveConfig.Settings, d.Instance.Config.Settings)
 		if err != nil {

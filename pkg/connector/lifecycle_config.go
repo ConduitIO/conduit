@@ -107,26 +107,35 @@ const DefaultActiveConfigPersistTimeout = 30 * time.Second
 
 // persistActiveConfig makes the instance's current Config its
 // LastActiveConfig and returns once that write is committed to the store
-// (durable, see Persister.writeAttempt). On any failure, including ctx ending
-// first or the wait passing DefaultActiveConfigPersistTimeout (overridable per
-// instance with activeConfigPersistTimeout, for tests), it puts the previous
-// LastActiveConfig back in memory and returns a
-// CodeConnectorStatePersistFailed error, so the next Open in this process
-// decides from what is stored, not from a value that never reached the store.
+// (durable, see Persister.writeAttempt).
+//
+// The whole write runs in its own goroutine: Persist (which takes the
+// persister's lock, and on a hung store waits behind a flush that holds it),
+// the Flush, and the wait for this connector's commit. Open waits for that
+// goroutine, for ctx, or for DefaultActiveConfigPersistTimeout
+// (activeConfigPersistTimeout in tests), whichever comes first, so it never
+// blocks unbounded while it holds the instance's write lock (Stop and the
+// API's plugin calls take it too). On main, Open called Persist inline under
+// that lock and hung the same way; this bounds it.
+//
+// Memory follows the store, never runs ahead of it:
+//
+//   - LastActiveConfig is set before the write, and only the write's own
+//     goroutine puts the previous value back, once the write is known to have
+//     failed. A write still in flight after Open gave up keeps the new value
+//     in memory, which is the value it will store if it lands, so the snapshot
+//     the persister takes whenever it gets its lock is never stale.
+//   - While a write is in flight, the instance refuses to start
+//     (checkActiveConfigWrite) and to be deleted (Close): a start would see
+//     LastActiveConfig already set, deliver no event and open the plugin
+//     without a durable record; a delete would remove the record that the
+//     late write then puts back. Both refuse with
+//     CodeConnectorStatePersistFailed until the write ends, either way.
 //
 // It must be called with the instance's write lock held and the connector not
-// running: nothing else may Persist this instance in between, because the
-// persister keeps one pending write per connector and a later Persist would
-// replace this one's callback. Holding that lock is why the wait is bounded:
-// Stop and the API's plugin calls take it too.
-//
-// A failure leaves no partial state: the store holds either the previous
-// record or the whole new one. If the wait ends after the write was queued,
-// the write can still land later. That stores the LastActiveConfig of an
-// event that was delivered, which is the record the next start needs: the
-// next start in this process repeats the event (memory was put back) and
-// writes the same record again, and a restarted process reads it and
-// delivers nothing. Either way the plugin was never opened on this attempt.
+// running, after checkActiveConfigWrite returned nil: nothing else may Persist
+// this instance in between, because the persister keeps one pending write per
+// connector and a later Persist would replace this one's callback.
 func (i *Instance) persistActiveConfig(ctx context.Context) error {
 	// Read the previous value and set the new one in one critical section, so
 	// both are ordered with every other writer and with Snapshot readers.
@@ -144,49 +153,86 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	done := make(chan error, 1) // buffered: the callback must never block the persister
-	err := i.persister.Persist(ctx, i, 1, func(err error) { done <- err })
+	finished := make(chan struct{})
+	var result error // written by the goroutine before it closes finished
+	i.activeConfigWrite = finished
+	go func() {
+		defer close(finished)
+		result = i.writeActiveConfig(prev, set)
+	}()
+
+	var err error
+	select {
+	case <-finished:
+		err = result
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-timer.C:
+		// Invariant 3 (#3813): fail closed, the plugin is not opened without
+		// the durable write. The bound covers the whole write, Persist
+		// included, so a hung store cannot hold Open (and the instance lock).
+		// guard: connector-active-config-wait-bounded tests=^TestSource_Open_ActiveConfigWaitBoundedBehindHungFlush$
+		err = context.DeadlineExceeded
+	}
 	if err == nil {
-		// A detached context, as Teardown and ConnectorStopped do: the flush
-		// carries other connectors' writes, and a canceled or timed-out ctx
-		// would fail theirs too on a ctx-aware store
-		// (TestSource_Teardown_CanceledCtxDoesNotFailSharedBatch). It runs in
-		// its own goroutine because Flush waits, unconditionally, for a flush
-		// that is already running; the timer below is what bounds Open. The
-		// goroutine lives only as long as the store's current flush does, as
-		// in WaitPendingWritesContext.
-		go i.persister.Flush(context.Background()) //nolint:gosec // the flush is the persister's shared background write; it must outlive ctx
-		select {
-		case err = <-done:
-		case <-ctx.Done():
-			err = ctx.Err()
-		case <-timer.C:
-			// Invariant 3 (#3813): fail closed, the plugin is not opened
-			// without the durable write.
-			// guard: connector-active-config-wait-bounded tests=^TestSource_Open_ActiveConfigWaitTimesOut$
-			err = context.DeadlineExceeded
-		}
+		return nil
+	}
+	if _, ok := conduiterr.Get(err); ok {
+		return cerrors.Errorf("could not durably record the connector's active config before opening the plugin: %w", err)
+	}
+	ce := conduiterr.Wrap(CodeConnectorStatePersistFailed,
+		"could not durably record the connector's active config before opening the plugin: "+err.Error(), err)
+	ce.Suggestion = statePersistSuggestion
+	return ce
+}
+
+// writeActiveConfig is persistActiveConfig's write: it queues the instance,
+// flushes, and waits for this connector's outcome. On failure it puts prev
+// back in memory, unless something else replaced set meanwhile. It may run
+// long after Open gave up; it takes no instance lock.
+func (i *Instance) writeActiveConfig(prev, set Config) error {
+	done := make(chan error, 1) // buffered: the callback must never block the persister
+	// A detached context, as Teardown and ConnectorStopped do: the flush
+	// carries other connectors' writes, and a canceled ctx would fail theirs
+	// too on a ctx-aware store (TestSource_Teardown_CanceledCtxDoesNotFailSharedBatch).
+	err := i.persister.Persist(context.Background(), i, 1, func(err error) { done <- err })
+	if err == nil {
+		i.persister.Flush(context.Background())
+		err = <-done
 	}
 	if err != nil {
 		// Invariant 3 (#3813): memory must not claim a LastActiveConfig the
 		// store does not hold, or the next Open in this process skips the
-		// durable write and a crash after it repeats the "created" event. It
-		// is put back only if nothing else replaced it meanwhile.
+		// durable write and a crash after it repeats the "created" event.
 		// guard: connector-active-config-restored-on-failure tests=^TestSource_Open_ActiveConfigPersistFails_RetriesOnNextOpen$
 		i.mutate(func() {
 			if configEqual(i.LastActiveConfig, set) {
 				i.LastActiveConfig = prev
 			}
 		})
-		if _, ok := conduiterr.Get(err); ok {
-			return cerrors.Errorf("could not durably record the connector's active config before opening the plugin: %w", err)
-		}
-		ce := conduiterr.Wrap(CodeConnectorStatePersistFailed,
-			"could not durably record the connector's active config before opening the plugin: "+err.Error(), err)
-		ce.Suggestion = statePersistSuggestion
-		return ce
 	}
-	return nil
+	return err
+}
+
+// checkActiveConfigWrite returns a CodeConnectorStatePersistFailed error while
+// an earlier Open's LastActiveConfig write is still in flight (it outlived
+// that Open's bound), and nil otherwise. Callers hold the instance's write
+// lock, which is what orders it with persistActiveConfig setting the field.
+func (i *Instance) checkActiveConfigWrite() error {
+	if i.activeConfigWrite == nil {
+		return nil
+	}
+	select {
+	case <-i.activeConfigWrite:
+		i.activeConfigWrite = nil
+		return nil
+	default:
+	}
+	ce := conduiterr.New(CodeConnectorStatePersistFailed, fmt.Sprintf(
+		"connector %q: the write of its active config from an earlier start is still pending on the state store; "+
+			"refusing to start or delete it until that write ends", i.ID))
+	ce.Suggestion = statePersistSuggestion
+	return ce
 }
 
 // configEqual reports whether a and b have the same name and settings.

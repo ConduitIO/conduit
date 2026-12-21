@@ -16,6 +16,8 @@ package connector
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,46 +157,6 @@ func TestSource_Open_ActiveConfigPersistFails_RetriesOnNextOpen(t *testing.T) {
 	is.NoErr(src.Open(ctx))
 	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
 	is.NoErr(src.Teardown(ctx))
-}
-
-// blockingTxDB blocks every NewTransaction until release is closed.
-type blockingTxDB struct {
-	database.DB
-	release chan struct{}
-}
-
-func (b *blockingTxDB) NewTransaction(ctx context.Context, update bool) (database.Transaction, context.Context, error) {
-	<-b.release
-	return b.DB.NewTransaction(ctx, update)
-}
-
-// TestSource_Open_ActiveConfigWaitCanceled: Open's ctx ends while the write
-// is still pending. Open fails without opening the plugin and memory is put
-// back; the write landing afterwards stores the config of a delivered event.
-func TestSource_Open_ActiveConfigWaitCanceled(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	db := &blockingTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
-	persister := newLifecycleTestPersister(db)
-	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
-
-	openCtx, cancel := context.WithCancel(ctx)
-	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
-	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, pconnector.SourceLifecycleOnCreatedRequest) (pconnector.SourceLifecycleOnCreatedResponse, error) {
-			time.AfterFunc(50*time.Millisecond, cancel)
-			return pconnector.SourceLifecycleOnCreatedResponse{}, nil
-		})
-	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
-
-	err := src.Open(openCtx)
-	is.True(cerrors.Is(err, context.Canceled))
-	is.Equal(src.Instance.LastActiveConfig, Config{})
-
-	close(db.release)
-	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
-	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
 }
 
 // TestSource_Open_StoredPositionWithoutLastActiveConfig_Backfills: a source
@@ -388,57 +350,6 @@ func TestDestination_Open_ActiveConfigDurableBeforePluginOpen(t *testing.T) {
 	is.NoErr(dest.Teardown(ctx))
 }
 
-// TestSource_Open_ActiveConfigWaitTimesOut: Open's ctx has no deadline and
-// the store hangs. Open holds the instance's write lock while it waits, so the
-// wait is bounded: Open fails with a coded error, the plugin is not opened and
-// memory is put back. The write landing after the timeout leaves the store
-// consistent: a restarted process reads the config of an event that was
-// delivered and delivers nothing.
-func TestSource_Open_ActiveConfigWaitTimesOut(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-	db := &blockingTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			close(db.release)
-		}
-	}
-	t.Cleanup(release)
-	persister := newLifecycleTestPersister(db)
-	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
-	src.Instance.activeConfigPersistTimeout = 100 * time.Millisecond
-
-	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
-	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
-		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
-	// No Open: the plugin must not be opened without the durable write.
-	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
-
-	openErr := make(chan error, 1)
-	go func() { openErr <- src.Open(ctx) }()
-	var err error
-	select {
-	case err = <-openErr:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Open did not return on a hung store: the wait for the active config write is unbounded")
-	}
-	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
-	is.True(cerrors.Is(err, context.DeadlineExceeded))
-	is.Equal(src.Instance.LastActiveConfig, Config{})
-
-	release()
-	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
-	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
-
-	// A restarted process: the late write is read back and no event is due.
-	inst, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
-	is.NoErr(err)
-	is.Equal(inst.LastActiveConfig, src.Instance.Config)
-}
-
 // TestInstance_PersistActiveConfig_ConcurrentWriter runs persistActiveConfig,
 // on both its success and its failure (put back) paths, while another
 // goroutine writes LastActiveConfig through mutate and reads it through
@@ -560,4 +471,203 @@ func TestSource_Open_UnknownStateType_DoesNotPanic(t *testing.T) {
 		err = src.Open(ctx)
 	}()
 	is.Equal(conduiterr.ReasonOf(err), CodeConnectorLifecycleStateUnknown.String())
+}
+
+// hungTxDB blocks every NewTransaction until release is closed, and makes the
+// ones after failArmed is set fail.
+type hungTxDB struct {
+	database.DB
+	release   chan struct{}
+	failArmed atomic.Bool
+}
+
+func (h *hungTxDB) NewTransaction(ctx context.Context, update bool) (database.Transaction, context.Context, error) {
+	<-h.release
+	if h.failArmed.Load() {
+		return nil, ctx, cerrors.New("injected store failure")
+	}
+	return h.DB.NewTransaction(ctx, update)
+}
+
+// newHungSource builds a source over persister whose Open bound is 100 ms. Its
+// plugin accepts any number of Configure, lifecycle and Teardown calls and
+// must never be opened.
+func newHungSource(ctx context.Context, t *testing.T, ctrl *gomock.Controller, persister *Persister, id string) (*Source, *mock.SourcePlugin) {
+	t.Helper()
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
+	src.Instance.ID = id
+	src.Instance.activeConfigPersistTimeout = 100 * time.Millisecond
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).AnyTimes()
+	return src, srcMock
+}
+
+// openWithin runs src.Open with no deadline on its context and fails the test
+// if it does not return within d.
+func openWithin(t *testing.T, src *Source, d time.Duration) error {
+	t.Helper()
+	res := make(chan error, 1)
+	go func() { res <- src.Open(context.Background()) }()
+	select {
+	case err := <-res:
+		return err
+	case <-time.After(d):
+		t.Fatalf("Open of %s did not return within %s (its bound is 100ms): the active config wait is unbounded", src.Instance.ID, d)
+		return nil
+	}
+}
+
+// TestSource_Open_ActiveConfigWaitBoundedBehindHungFlush is the review's probe
+// (#3814): the store hangs, so the first flush never ends and every later
+// Flush holds the persister's lock while it waits behind it. Three sources
+// share the persister and their Opens have no deadline. Each Open must still
+// return within its bound with a coded error and without opening the plugin:
+// the bound covers Persist (which takes that lock), not only the commit.
+// Before, the third Open blocked in Persist, holding the instance lock.
+func TestSource_Open_ActiveConfigWaitBoundedBehindHungFlush(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &hungTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	t.Cleanup(func() { close(db.release) })
+	persister := newLifecycleTestPersister(db)
+
+	for n := range 3 {
+		src, _ := newHungSource(ctx, t, gomock.NewController(t), persister, fmt.Sprintf("hung-%d", n))
+		err := openWithin(t, src, 3*time.Second)
+		is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+		is.True(cerrors.Is(err, context.DeadlineExceeded))
+	}
+}
+
+// TestSource_Open_RefusedWhileActiveConfigWritePending: after an Open gave up
+// on a write that is still in flight, memory holds the new LastActiveConfig
+// (the value the write will store if it lands). A second Open must not decide
+// from it, which would deliver no event and open the plugin with nothing
+// durable: it refuses at once. Once the write lands, the next Open delivers
+// no event (the store has the record) and opens the plugin.
+func TestSource_Open_RefusedWhileActiveConfigWritePending(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &hungTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	persister := newLifecycleTestPersister(db)
+	ctrl := gomock.NewController(t)
+	src, srcMock := newHungSource(ctx, t, ctrl, persister, "pending")
+
+	err := openWithin(t, src, 3*time.Second)
+	is.True(cerrors.Is(err, context.DeadlineExceeded))
+	is.Equal(src.Instance.LastActiveConfig, src.Instance.Config) // what the write will store
+
+	err = openWithin(t, src, 3*time.Second)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+	is.True(!cerrors.Is(err, context.DeadlineExceeded)) // refused, not waited
+
+	close(db.release)
+	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
+	is.Equal(storedActiveConfig(ctx, t, db, "pending"), src.Instance.Config)
+
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	src.Instance.activeConfigPersistTimeout = 0
+	is.NoErr(openWithin(t, src, 3*time.Second))
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Open_LateWriteFailurePutsMemoryBack: the write outlives Open and
+// then fails. Memory goes back to the previous LastActiveConfig, so the next
+// Open delivers "created" again and writes it.
+func TestSource_Open_LateWriteFailurePutsMemoryBack(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &hungTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	db.failArmed.Store(true)
+	persister := newLifecycleTestPersister(db)
+	src, _ := newHungSource(ctx, t, gomock.NewController(t), persister, "late-fail")
+
+	err := openWithin(t, src, 3*time.Second)
+	is.True(cerrors.Is(err, context.DeadlineExceeded))
+	close(db.release)
+	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
+	src.Instance.Lock()
+	<-src.Instance.activeConfigWrite
+	src.Instance.Unlock()
+	is.Equal(src.Instance.Snapshot().LastActiveConfig, Config{})
+}
+
+// TestDestination_Open_RefusedWhileActiveConfigWritePending is the
+// destination side of TestSource_Open_RefusedWhileActiveConfigWritePending.
+func TestDestination_Open_RefusedWhileActiveConfigWritePending(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &hungTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	t.Cleanup(func() { close(db.release) })
+	dest, destMock := newTestDestinationWithPersister(ctx, t, gomock.NewController(t), newLifecycleTestPersister(db))
+	dest.Instance.activeConfigPersistTimeout = 100 * time.Millisecond
+	destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil).AnyTimes()
+	destMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.DestinationLifecycleOnCreatedResponse{}, nil).AnyTimes()
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil).AnyTimes()
+	// No Open, ever.
+
+	err := dest.Open(ctx)
+	is.True(cerrors.Is(err, context.DeadlineExceeded))
+	err = dest.Open(ctx)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+	is.True(!cerrors.Is(err, context.DeadlineExceeded))
+}
+
+// TestInstance_Close_RefusedWhileActiveConfigWritePending: a delete while the
+// write is in flight is refused (the late write would put the record back),
+// even with force. Once the write has landed, the delete delivers "deleted":
+// memory kept the LastActiveConfig of the "created" the plugin got, so the
+// plugin's cleanup is not skipped.
+func TestInstance_Close_RefusedWhileActiveConfigWritePending(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &hungTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	persister := newLifecycleTestPersister(db)
+	ctrl := gomock.NewController(t)
+	src, srcMock := newHungSource(ctx, t, ctrl, persister, "test-connector-id")
+	fetcher := fakePluginFetcher{src.Instance.Plugin: func() *mock.Dispenser {
+		d := mock.NewDispenser(ctrl)
+		d.EXPECT().DispenseSource().Return(srcMock, nil).AnyTimes()
+		return d
+	}()}
+
+	err := openWithin(t, src, 3*time.Second)
+	is.True(cerrors.Is(err, context.DeadlineExceeded))
+
+	err = src.Instance.Close(WithForceDelete(ctx), fetcher)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+
+	close(db.release)
+	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
+	srcMock.EXPECT().LifecycleOnDeleted(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnDeletedResponse{}, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = src.Instance.Close(ctx, fetcher)
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond) // the write's goroutine ends just after its callback
+	}
+	is.NoErr(err)
+}
+
+// TestSource_Open_ActiveConfigWaitCanceled: Open's ctx ends while the write
+// hangs. Open fails with the ctx error and does not open the plugin.
+func TestSource_Open_ActiveConfigWaitCanceled(t *testing.T) {
+	is := is.New(t)
+	db := &hungTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	t.Cleanup(func() { close(db.release) })
+	src, _ := newHungSource(context.Background(), t, gomock.NewController(t), newLifecycleTestPersister(db), "canceled")
+	src.Instance.activeConfigPersistTimeout = time.Hour
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := src.Open(ctx)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+	is.True(cerrors.Is(err, context.DeadlineExceeded))
 }

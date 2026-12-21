@@ -54,9 +54,9 @@ its next start. That state exists today in three ways:
 
 When Open delivers a lifecycle event, it marks the config active, queues the instance with the persister, forces a
 flush, and waits for that connector's own write outcome (`Instance.persistActiveConfig`). Only a committed write
-lets Open go on to the plugin's `Open`. A failed write, or Open's context ending first, fails Open: the plugin is
-torn down without being opened, and the in-memory LastActiveConfig is put back to what the store holds, so the next
-Open in the same process repeats the event and the write instead of skipping both.
+lets Open go on to the plugin's `Open`. A failed write, Open's context ending first, or the bound passing fails
+Open: the plugin is torn down without being opened. A write that failed puts the in-memory LastActiveConfig back to
+what the store holds, so the next Open in the same process repeats the event and the write instead of skipping both.
 
 Order on the path, for both sources and destinations:
 
@@ -67,13 +67,27 @@ Configure -> lifecycle event -> LastActiveConfig committed -> plugin Open -> Run
 A crash before the commit repeats the event on the next start, but the plugin was never opened, so it has read
 nothing and the repeated "created" is still a first start. A crash after the commit cannot repeat it.
 
-The wait is bounded by `DefaultActiveConfigPersistTimeout` (30 s) as well as by Open's context, because Open holds
-the instance's write lock while it waits. The flush itself runs on a detached context, as `Teardown`'s does: it
-carries other connectors' writes, and a context that ends would fail theirs on a store that honours it
-(`TestSource_Teardown_CanceledCtxDoesNotFailSharedBatch`). The flush goroutine lives as long as the store's current
-flush, as in `WaitPendingWritesContext`, and a write that lands after Open gave up is consistent (see failure
-modes). `LastActiveConfig` is read and set in one `dataMu` critical section and put back only if nothing replaced it
-meanwhile.
+The whole write (`Persist`, the `Flush`, and the wait for this connector's commit) runs in its own goroutine, and
+Open waits for it, for its context, or for `DefaultActiveConfigPersistTimeout` (30 s), whichever comes first. The
+bound has to cover `Persist`, not only the commit: `Persist` takes the persister's lock, and on a hung store a
+`Flush` holds that lock while it waits behind the flush that hangs, so a `Persist` called inline would block with
+no bound while Open holds the instance's write lock (which Stop and the API's plugin calls also take). `main` called
+`Persist` inline the same way, so this also fixes a hang that predates this change.
+
+A write that outlives Open's bound keeps running, and memory follows the store:
+
+- The new LastActiveConfig stays in memory while the write is in flight. It is the value the write stores if it
+  lands, so the snapshot the persister takes whenever it gets its lock is never stale. Only the write itself, once it
+  has failed, puts the previous value back (and only if nothing replaced it).
+- While the write is in flight the connector refuses to start (a start would see LastActiveConfig already set,
+  deliver no event and open the plugin with nothing durable) and to be deleted, even with force (the late write
+  would put the deleted record back). Both refuse at once with `connector.state_persist_failed` and work again when
+  the write ends.
+
+The flush runs on a detached context, as `Teardown`'s does: it carries other connectors' writes, and a context that
+ends would fail theirs on a store that honours it (`TestSource_Teardown_CanceledCtxDoesNotFailSharedBatch`). The
+write's goroutine lives as long as the store keeps it waiting, as in `WaitPendingWritesContext`.
+`LastActiveConfig` is read and set in one `dataMu` critical section.
 
 The write goes through the persister, not around it: the persister serializes flushes (`triggerFlush` waits for the
 running one), so an older snapshot of this instance can never land after the new one. The flush uses a detached
@@ -140,10 +154,14 @@ Rejected.
 | `kill -9` after the event, before the commit | same: event repeated, plugin never opened | nothing; expected. Tested by `TestSIGKILL_AfterOpen_OnCreatedNotRedelivered` (kills after the first read; fails on `main`) |
 | `kill -9` after the commit | event not repeated | `TestSIGKILL_AfterOpen_OnCreatedNotRedelivered` |
 | the write fails | Open fails with `connector.state_persist_failed`; plugin torn down unopened; memory put back; pipeline error recovery retries, delivering the event again before Open | pipeline `recovering`; runbook `connector-state-write-failures.md` |
-| Open's context ends while waiting | Open fails; the write may still land later, storing the config of an event that was delivered | the start error; next start delivers no event |
+| Open's context ends while waiting | as for the bound below | the start error |
 | the store is slow | Open waits for one commit (and any flush already running) | start latency; `conduit_persister_commit_seconds` |
-| the store hangs | Open waits at most `DefaultActiveConfigPersistTimeout` (30 s), or until its context ends, then fails with `connector.state_persist_failed` without opening the plugin. Open holds the instance's write lock while it waits (Stop and API plugin calls take it too), which is why the wait is bounded even when Open's context has no deadline | the start error; the stalled persister |
-| the write lands after the timeout | the store holds the config of an event that was delivered; memory was put back, so a retry in the same process repeats the event before Open and writes the same record; a restarted process reads it and delivers nothing | nothing; `TestSource_Open_ActiveConfigWaitTimesOut` |
+| the store hangs, including behind an earlier hung flush that holds the persister's lock | Open waits at most `DefaultActiveConfigPersistTimeout` (30 s), or until its context ends, then fails with `connector.state_persist_failed` without opening the plugin. The bound covers `Persist` too (`TestSource_Open_ActiveConfigWaitBoundedBehindHungFlush`: three Opens behind one hung flush, each returns in its bound; before, the third hung) | the start error; the stalled persister |
+| a start or delete while the write is still in flight | refused at once with `connector.state_persist_failed`; works again once the write ends | the error; `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
+| the write lands after the bound | memory already holds that value: the next start delivers no event and opens the plugin; a delete delivers "deleted" (the plugin got "created", so its cleanup runs) | `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
+| the write fails after the bound | the write puts the previous value back; the next start delivers the event again before the plugin opens | `TestSource_Open_LateWriteFailurePutsMemoryBack` |
+| the store never recovers | the connector stays refused (start and delete) until Conduit restarts; it never opens without a durable record | the refusals |
+| a connector update through the API while the write is in flight | the late write stores the instance as it is when the persister takes its snapshot; an update written in between can be overwritten by that snapshot. This is the same exposure every asynchronous persister write already has (Ack, and the lifecycle write on `main`) and is not changed here | none |
 | other connectors queued in the same batch | flushed earlier than their timer | nothing; earlier durability only |
 | stored state of unknown type with no LastActiveConfig | Open refuses | `connector.lifecycle_state_unknown`, runbook `connector-lifecycle-state-unknown.md` |
 | backfilled source whose config changed since its position was written | no "updated" event: there is no previous config to send | the info log line at the backfill |
@@ -178,13 +196,15 @@ No new metric: a backfill happens once per connector, and a failure already stop
 
 - `tests/chaos`: `TestSIGKILL_AfterOpen_OnCreatedNotRedelivered` (fails on `main`: "created" delivered twice).
 - `pkg/connector/lifecycle_config_test.go`: durable before plugin Open (source "created" and "updated",
-  destination "created"), write failure retried on the next Open, ctx canceled during the wait, the bounded wait
-  on a hung store, a concurrent writer under `-race`, backfill, empty position, unknown state type, the decision
-  table, and the pre-v0.4.1 upgrade path.
+  destination "created"), write failure retried on the next Open, the bound on a hung store (behind a hung flush),
+  refusals while a write is in flight, a late write failure, a concurrent writer under `-race`, backfill, empty
+  position, unknown state type, the decision table, and the pre-v0.4.1 upgrade path (a binary-level run is #3815).
 - Guards (`// guard:`), each killed by `tools/guardmut`: `connector-source-lifecycle-config-durable-before-open`,
   `connector-destination-lifecycle-config-durable-before-open`, `connector-source-lifecycle-backfill-skips-created`,
   `connector-source-lifecycle-unknown-state-fails-closed`, `connector-active-config-restored-on-failure`,
-  `connector-active-config-wait-bounded`, `connector-source-open-refuses-unknown-state`.
+  `connector-active-config-wait-bounded`, `connector-source-open-refuses-unknown-state`,
+  `connector-source-refuses-pending-active-config`, `connector-destination-refuses-pending-active-config`,
+  `connector-close-refuses-pending-active-config`.
 
 ## Open questions
 

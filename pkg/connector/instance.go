@@ -112,6 +112,11 @@ type Instance struct {
 	// activeConfigPersistTimeout overrides DefaultActiveConfigPersistTimeout
 	// for tests; 0 means the default. See persistActiveConfig.
 	activeConfigPersistTimeout time.Duration
+	// activeConfigWrite is closed when the latest LastActiveConfig write
+	// (persistActiveConfig) has ended, whatever its outcome; nil if none was
+	// started. Read and written with the instance's write lock held. See
+	// checkActiveConfigWrite.
+	activeConfigWrite chan struct{}
 
 	sync.RWMutex
 }
@@ -272,6 +277,17 @@ func (i *Instance) Close(ctx context.Context, dispenserFetcher PluginDispenserFe
 	// stays nil while Open still sets i.connector. A shortcut keyed on the
 	// settings alone would skip newConnector's ErrConnectorRunning check and
 	// let the caller remove the record from under a live plugin.
+	// Invariant 3 (#3813): a LastActiveConfig write that outlived its Open
+	// would put the record back after the delete removed it. Refused even
+	// with force: force skips the plugin's hook, not the store's consistency.
+	i.Lock()
+	pendingErr := i.checkActiveConfigWrite()
+	i.Unlock()
+	// guard: connector-close-refuses-pending-active-config tests=^TestInstance_Close_RefusedWhileActiveConfigWritePending$
+	if pendingErr != nil {
+		return pendingErr
+	}
+
 	i.RLock()
 	neverStarted := i.LastActiveConfig.Settings == nil && i.connector == nil
 	i.RUnlock()
