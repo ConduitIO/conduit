@@ -505,9 +505,27 @@ the operator policy only.
      approval of a PR it authored does not count, the last push to an intake branch is always the App's so an approval
      must come from someone else after it, a push after an approval dismisses that approval, and the App is not a
      bypass actor. A PR it opens reaches `main` only through DeVaris's code-owner review or a bypass by a
-     `registry-maintainers` member. The deploy key is the remaining path to `main` without a review.
-     It is held only by `index-sign`, and `index-sign` pushes only the signed index it builds from an already-merged
-     `main`. `index-sign`'s deploy-key push was checked after the ruleset change and still works.
+     `registry-maintainers` member. The deploy key is one path to `main` without a review, and it is not the only one
+     (next bullet). It is held only by `index-sign`, and `index-sign` pushes only the signed index it builds from an
+     already-merged `main`. `index-sign`'s deploy-key push was checked after the ruleset change and still works.
+   - **Other paths to `main` without a review, and a risk DeVaris accepted (2026-12-20).** The org owners of
+     `ConduitIO` are admins of every repository, the registry included. That is the default for org owners. They are
+     not repository collaborators, so the `registry-maintainers` change does not touch them. Any owner can edit or
+     disable ruleset 25118147, add a bypass actor, or change the Actions settings, and then push to `main`. These are
+     audited settings changes, not silent bypasses, but they are a path to `main` with no review. Besides DeVaris
+     (`devarismeroxa`) the owners are:
+     - `simonl2002`, whose latest ConduitIO commit is from May 2025;
+     - `ahmeroxa`, whose latest ConduitIO commit is from September 2023. It is a second account of Ali Hamidi;
+     - `ahamidi`, with no ConduitIO commit.
+
+     DeVaris decided on 2026-12-20 to keep all three as org owners and accepted the risk. It is not mitigated by
+     prevention. It is covered by detection (the weekly ruleset-drift check, implementation step 11): a change to the
+     ruleset, or a new admin or owner, turns a scheduled job red within a week, and the org audit log and the ruleset
+     history record who made it.
+   - **Open observations, not decisions.** Two org settings were read on 2026-12-20 and no decision has been made on
+     either. Two-factor authentication is not required for the organization. The default repository permission for
+     members is `write`. Both widen who could act on the registry if an account were taken over. They are listed so
+     that a later decision is taken knowingly.
    - **When the bar fails.** No registry PR is opened. The intake run writes a job summary listing each check with its
      evidence, and it opens or updates one issue in the registry repository, labelled `registry-gate`, naming the
      connector, tag and failing checks. The connector's own `gate` job (item 2) reports the same result on the
@@ -889,6 +907,13 @@ gains nothing for discovery: everything search shows is already in the index (na
    suggestions (never an install), and the `llms.txt` registry section from a committed, verified index snapshot
    refreshed in each release-prep PR (Tier 2).
 10. Wave 0, then waves 1 to 3.
+11. The weekly ruleset-drift check (Tier 1, registry; section 6.5). A scheduled workflow in the registry repository
+    diffs ruleset 25118147 against the values section 6.5 states: the bypass actors, the rules, and the required check
+    `validate`. It also diffs the repository admin list and the `ConduitIO` owner list against an allowlist
+    committed in the repository, so a change to the allowlist is a reviewed PR. The job goes red on any difference and
+    names it. It needs a read-only credential that can read ruleset bypass actors and the org owner list: a
+    fine-grained token or an App scoped to repository administration read and organization members read, held as a
+    secret of its own environment, used by this workflow only. It lands after the freeze.
 
 Each step lands after the core freeze unless DeVaris makes an exception.
 
