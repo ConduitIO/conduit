@@ -93,6 +93,9 @@ When a source has no LastActiveConfig, Open looks at its stored state before del
 | `SourceState` with a non-empty position | existing: no event, backfill LastActiveConfig with the current config | the plugin opens at that position, so it is not a first start |
 | anything else | refuse with `connector.lifecycle_state_unknown` | cannot tell; never guess |
 
+A source whose Config has no settings map gets no lifecycle event at all (both configs are nil), so there is no event
+to replace and nothing is backfilled or written for it.
+
 The rule is "the plugin will open with a position" because that is the question a connector's first-start logic
 asks, and the engine knows the answer exactly. It is the same test provisioning uses to decide whether a plan
 drops a position (`hasStoredPosition`).
