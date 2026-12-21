@@ -168,13 +168,19 @@ B3 rules (decided 2026-12-18):
   # traces are hamba's init and a sync.Pool edge from json.Marshal. No upstream fix (pulsar-client-go v0.21.0
   # pins hamba v2.29.0). Re-assess when the connector starts using Pulsar schemas or TableView.
   # Tracking: conduitio-labs/conduit-connector-pulsar#95
+  # expires-when: Schema:, GetSchemaValue, TableView
   GO-2026-5046
   GO-2026-5047
   GO-2026-5048
   ```
 
-  A reviewer of a pulsar PR that adds schema or TableView use must remove these lines in the same change, which
-  turns B3 red until upstream ships a fix.
+  The baseline expires on its own trigger. Each baseline entry may carry an `expires-when:` line, a list of
+  identifiers that must not appear in the connector's Go source. The weekly re-check (section 6, item 4) checks out the
+  newest listed tag, and if any identifier appears outside test files, it fails B3 for that version and opens a
+  `registry-gate` issue naming the entry. For pulsar the line is
+  `expires-when: Schema:, GetSchemaValue, TableView`. So adding schema or TableView use turns B3 red at the next weekly
+  run, without relying on a reviewer to remember, until upstream ships a fix or the entry is re-justified in a reviewed
+  registry PR.
 
 Secrets:
 
@@ -380,14 +386,73 @@ the operator policy only.
      reviewed registry PR changes. For each new release tag of a listed repository it:
      1. downloads the release assets and verifies their signatures and provenance against the identity pinned for
         that repository, the same checks `install` runs;
-     2. triggers `entry-gate.yml` (item 3) at the tag's commit and waits for B1 to B4;
+     2. dispatches `entry-gate.yml` (item 3) in labs-acceptance at the tag's commit, and reads its result through
+        `labscatalog.Bind`, which binds it to that workflow file, a run on `main` and the manifest digest;
      3. if both pass, opens a version-bump PR for a listed name, or a first-registration PR for a new one, as a draft
         that it marks ready once the evidence is attached. Index-CI re-checks it, and a human approves and merges.
-   - **No credential in labs.** The intake workflow uses the registry repository's own `GITHUB_TOKEN`, scoped by its
-     `permissions:` block to `contents: write` and `pull-requests: write` on the registry only. Labs repositories hold
-     no registry credential, so there is no shared App key to leak and nothing to rotate per wave. A labs
-     repository's `publish.yml` keeps the register step in `dry-run`, which still validates the manifest at release
-     time. Polling public releases needs only read access, which any token has.
+   - **The intake App (decided by DeVaris, 2026-12-20, option A).** The registry's `GITHUB_TOKEN` cannot do two things
+     intake needs. A PR it opens starts no workflow runs, so the required `validate` check would never report. And it
+     cannot dispatch a workflow in another repository. So intake authenticates as a GitHub App, `conduit-registry-intake`:
+     - **Installed on two repositories only:** `ConduitIO/conduit-connector-registry` and `ConduitIO/labs-acceptance`.
+       Labs repositories hold no credential, and the App is not installed on any of them.
+     - **Permissions, each with its reason:**
+       - registry `contents: write`: push the intake PR's branch (`intake/<name>-<tag>`). The ruleset on `main` does not
+         list the App as a bypass actor, so it cannot push to `main`.
+       - registry `pull_requests: write`: open the PR, update its body with evidence, and mark it ready.
+       - labs-acceptance `actions: write`: dispatch `entry-gate.yml` (`workflow_dispatch`).
+       - `metadata: read` on both, which GitHub grants to every App.
+       - Nothing else: no `issues`, no `checks`, no `statuses`, no `workflows`, no organization permissions. The
+         `registry-gate` issue is written with the intake workflow's own `GITHUB_TOKEN` (`issues: write`).
+     - **Where the key lives.** The App's private key is a secret of a `registry-intake` environment in the registry
+       repository only. The environment's deployment rule allows only the `main` branch, and only `labs-intake.yml`
+       declares that environment, so no other workflow and no PR branch can read the key. A required-reviewer rule on
+       the environment would stop the scheduled runs from proceeding unattended, so the branch restriction is the
+       control. Approval happens on the PRs instead (below).
+     - **Short-lived tokens.** Each run mints an installation token at the start (`actions/create-github-app-token`,
+       pinned by SHA). The token is scoped to the two repositories and the permissions above, and it expires after one
+       hour. Nothing is stored between runs.
+     - **CI runs, and a human still merges.** A PR opened by an App installation token triggers `pull_request`
+       workflows normally, so index-CI runs and the required `validate` check reports on the PR head. The ruleset
+       requires one approving review. GitHub does not count an approval from a PR's author, and the App is the author
+       of every intake PR, so the App cannot approve its own PRs. The App is not a bypass actor, so it cannot merge
+       one either. Every intake PR therefore needs a human to approve and merge it, or the admin to merge it after
+       reading it. Implementation check: before the first wave, open a test intake PR, have the App submit an approving
+       review, and confirm the ruleset still reports the PR as unmergeable. Record the result in the implementation
+       PR.
+     - **Key rotation.** Rotate quarterly, and at once on suspicion. In the App settings, generate a new key, replace
+       the environment secret, run `labs-intake.yml` once by `workflow_dispatch` to confirm it, then delete the old key.
+       GitHub allows several active keys, so there is no gap.
+     - **If the key leaks.** The holder can do what the permissions allow and no more:
+       - open and update registry PRs, and push non-`main` branches of the registry;
+       - dispatch, re-run or cancel labs-acceptance workflow runs.
+
+       It cannot merge or approve a registry PR (the ruleset, and the author rule), cannot push `main`, and cannot
+       change what installs: clients verify the index against the root keys, which neither the App nor any workflow
+       holds. Response: delete the key in the App settings (it stops working at once), suspend the installation if
+       needed, close the PRs and branches it opened, and check labs-acceptance results bound during the window (a
+       cancelled or re-run gate shows in the run history, and `labscatalog.Bind` only accepts runs of the pinned
+       workflow on `main`).
+   - **Labs repositories hold no credential.** A labs repository's `publish.yml` keeps the register step in `dry-run`,
+     which still validates the manifest at release time. Polling public releases needs only read access.
+   - **Data that labs writers control is treated as hostile input.** Intake holds `contents: write` and reads tag
+     names, release names and bodies, and asset names, which any writer of a labs repository controls. So:
+     - none of it is interpolated into a `run:` script with `${{ }}`. It is passed through `env:` and quoted;
+     - the tag must match `^v[0-9]+\.[0-9]+\.[0-9]+$` before it is used for anything (branch name, file path, PR
+       title). Anything else is reported in the `registry-gate` issue and skipped;
+     - asset names are matched against the exact names the manifest expects, never used as paths;
+     - the release name and body are never copied into the PR. The PR body is built from the verified manifest and
+       the bound gate result only;
+     - downloaded assets are only verified (cosign, slsa-verifier) and hashed, never executed in this job. B1 runs
+       the plugin in the labs-acceptance sandbox, which holds no secrets.
+   - **Known limit: a compromised labs writer passes signature checks.** The pinned identity accepts any `publish.yml`
+     run on a `v*` tag of the listed repository, and the `publish.yml` that runs is the one at the tag, which a
+     repository writer controls. So a release built and signed by a compromised writer, or from a malicious commit,
+     passes signature and provenance checks by design: they prove where an artifact was built, not that its code is
+     benign. The controls for that case are the entry bar (B1 to B4 on the tag's source, in the no-secrets runner),
+     the human review of the intake PR, which shows the diff from the previous listed tag's commit, and the yank path
+     (section 4) once something is found. The mitigation this design adds: an intake PR whose tag commit changes
+     `publish.yml` or the release workflow since the previous listed tag is labelled `workflow-changed`, and its body
+     says so first, so the reviewer reads that diff before approving.
    - **Why polling, not an event.** A labs release cannot notify the registry without a credential in the labs
      repository, and an org webhook would need a hosted receiver, which the registry does not have (it is a static
      signed document). A release waits at most one polling interval for its PR, which is acceptable for a registry
@@ -403,7 +468,7 @@ the operator policy only.
      - default workflow permissions are `read`, and GitHub Actions cannot approve pull requests;
      - every registry workflow declares explicit `permissions:`.
 
-     So `labs-intake.yml` can open and update PRs, but it cannot approve or merge one, and a PR it opens reaches `main`
+     So the intake App can open and update PRs, but it cannot approve or merge one, and a PR it opens reaches `main`
      only through a human review or an admin bypass. The deploy key is the remaining path to `main` without a review.
      It is held only by `index-sign`, and `index-sign` pushes only the signed index it builds from an already-merged
      `main`. `index-sign`'s deploy-key push was checked after the ruleset change and still works.
@@ -589,6 +654,8 @@ Approved by DeVaris on 2026-12-18 as part of this design.
      copies the current signed index into the snapshot and regenerates `llms.txt`, so each release's `llms.txt` lists
      the registry as of that release. Between releases the section can lag the live index. It names the snapshot's
      index version and date, and points to `conduit connectors search` as the current list.
+   - **Root-key rotation.** The snapshot is verified with the embedded trust anchors, so a root-key rotation must
+     refresh the snapshot in the same PR that changes the anchors, or `make generate` fails verification.
    - **The site is live.** The `conduit.io` connector pages come from the live index (item 3), so the web view does
      not lag.
 5. **Automatic.** A registry PR that lists, flags or delists a name changes the signed index, and nothing else is
@@ -713,6 +780,21 @@ gains nothing for discovery: everything search shows is already in the index (na
 15. **A typosquatted name.** `install` installs exact names only and only prints suggestions, so a look-alike name
     installs only if someone types it.
 
+16. **An intake PR has no index-CI result.** It is not mergeable: `validate` is required. It is never admin-bypassed,
+    because index-CI is the authoritative re-check. Intake re-runs index-CI by pushing an empty commit to the PR branch
+    on its next run, and the `registry-gate` issue lists PRs that have waited more than a day.
+17. **The App is uninstalled, its key is deleted or rotated away, or the token cannot be minted.** The intake run fails
+    at its first step, so no PR is opened and nothing is admitted. The failed scheduled run is the alert (workflow
+    failure notifications go to the registry admins), and the run's `GITHUB_TOKEN` opens or updates a
+    `registry-intake-down` issue. The next scheduled run retries; nothing is lost, because intake is idempotent per tag
+    (failure mode 13).
+18. **The `entry-gate.yml` dispatch fails, or its run does not finish.** Intake records the release as pending in the
+    run summary and opens no PR. The next run dispatches again. A release pending for more than a day is listed in the
+    `registry-gate` issue, and one with no result after 7 days fails the weekly re-check (failure mode 13).
+19. **A labs writer puts hostile text in a tag, release or asset name.** It is passed through `env:`, never
+    interpolated into a script; a tag that does not match the version pattern is skipped and reported; release text is
+    never copied into the PR (section 6.5).
+
 ## Upgrade and rollback
 
 - **Index.** `owner`, `standing` and the `verified`/`adapter` deprecation are additive.
@@ -752,10 +834,11 @@ gains nothing for discovery: everything search shows is already in the index (na
    restrictions. `ConduitIO/conduit-connector-registry`, plus `pkg/registry/index` structs and forward-compat tests.
 2. `ci/conduitio-advisories.yaml` with a data-changing classification per entry, its staleness check (failure mode 4),
    and the per-connector govulncheck baselines `ci/govulncheck-baseline/<name>.txt`.
-3. The registry's `labs-intake.yml` workflow and `ci/labs-intake.yaml`; the per-repository `publish.yml` migrations
+3. The `conduit-registry-intake` App (installed on the registry and labs-acceptance only), the `registry-intake`
+   environment, the registry's `labs-intake.yml` workflow and `ci/labs-intake.yaml`; the per-repository `publish.yml` migrations
    (pin, `gate` job, register kept in `dry-run`; section 6.5), in wave order.
 4. labs-acceptance: extend the manifest to `ConduitIO/conduit-connector-*`; add `entry-gate.yml` (B1, B3, B4),
-   triggered by `labs-intake.yml` and nightly.
+   dispatched by the intake App and run nightly.
 5. `connector-entry-gate.yml` in `ConduitIO/conduit`, and the reference workflow update in `connector-publish-action`.
 6. The `delist-bot` flag and delist PRs, and the weekly re-check.
 7. CLI display, `install.allowed-tiers` with its load-time validation, and the resolver returning
