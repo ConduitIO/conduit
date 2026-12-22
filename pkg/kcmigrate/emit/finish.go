@@ -567,6 +567,9 @@ var kafkaMirrorFirstRelease = map[string]string{
 	"v0.20.1": "v0.23.0",
 	// Bumped in go.mod by #3784, also before v0.23.0 is cut.
 	"v0.21.0": "v0.23.0",
+	// Bumped in go.mod by the built-in connector bump of 2026-12-21, after
+	// v0.23.0; v0.24.0 is the next release.
+	"v0.21.1": "v0.24.0",
 }
 
 // mirrorMinConduit returns the minimum Conduit release for a file pinned to the

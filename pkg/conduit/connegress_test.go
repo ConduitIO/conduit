@@ -203,6 +203,25 @@ func TestConnectorEgress_ConfigIsValidatedAtStartup(t *testing.T) {
 	}
 }
 
+// notDialedParams are built-in connector parameters whose names look like
+// addresses but are not a place the connector connects to. Each entry was read
+// in the connector's source.
+var notDialedParams = map[string]string{
+	"aws.serverSideEncryption": "s3: encryption mode",
+	// s3 v0.16.0 notification mode. The queue URL is only the QueueUrl field of
+	// the SQS requests (source/notify/checks.go, source/iterator); the SQS, SNS
+	// and EventBridge clients take BaseEndpoint from aws.endpoint, which
+	// s3Egress already vets (or refuses as unvettable when unset), and dial
+	// through the host dialer (config.LoadAWSConfig). aws-sdk-go-v2/service/sqs
+	// v1.55.2 has no option that routes a request by the queue URL's host.
+	"notifications.queueURL":        "s3: SQS request parameter, dialed host is aws.endpoint",
+	"notifications.redriveQueueURL": "s3: SQS request parameter, dialed host is aws.endpoint",
+	// s3 v0.17.0 Security Lake layout: "securityLake" matches "uri".
+	"securityLake.accountId": "s3: AWS account ID, an object key partition",
+	"securityLake.region":    "s3: AWS region name, an object key partition",
+	"securityLake.sources":   "s3: class_uid:sourceName:sourceVersion list, object key prefixes",
+}
+
 // TestBuiltinConnectorNetworkParams fails when a built-in connector gains a
 // parameter that looks like it names a network address and is not covered by
 // egressRefs. It keeps the table of connection targets from going stale when a
@@ -221,7 +240,7 @@ func TestBuiltinConnectorNetworkParams(t *testing.T) {
 			if strings.HasPrefix(key, "sdk.") || !looksLikeAddress.MatchString(key) {
 				return
 			}
-			if key == "aws.serverSideEncryption" { // s3: encryption mode, not an address
+			if _, ok := notDialedParams[key]; ok {
 				return
 			}
 			if _, ok := covered[name][key]; !ok {

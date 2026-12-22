@@ -1,0 +1,25 @@
+version: "2.2"
+pipelines:
+  - id: p4-kafka-s3
+    status: running
+    description: kafka -> s3 destination (json)
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:kafka
+        settings:
+          servers: 127.0.0.1:56832
+          topics: ksrc
+          readFromBeginning: "true"
+      - id: dst
+        type: destination
+        plugin: builtin:s3
+        settings:
+          aws.bucket: upgbucket
+          aws.region: us-east-1
+          aws.accessKeyId: upgkey
+          aws.secretAccessKey: upgsecret1234
+          aws.endpoint: http://127.0.0.1:56833
+          aws.pathStyle: "true"
+          format: json
+          prefix: p4/

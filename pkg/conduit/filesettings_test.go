@@ -199,6 +199,10 @@ var nonFileParams = map[string]string{
 	"aws.sseKmsKeyId":        "s3: KMS key identifier",
 	"aws.pathStyle":          "s3: addressing style switch",
 	"partitioner.pathFormat": "s3: object key pattern, not a local path",
+	// s3 v0.16.0 notification mode: SQS queue URLs, sent as the QueueUrl
+	// field of SQS requests, never opened as files.
+	"notifications.queueURL":        "s3: SQS queue URL",
+	"notifications.redriveQueueURL": "s3: SQS queue URL",
 }
 
 // TestBuiltinConnectorFileParams fails when a built-in connector gains a

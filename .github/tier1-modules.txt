@@ -59,6 +59,11 @@ github.com/twmb/franz-go
 # and its neighbours); badger is the embedded KV store's on-disk format.
 github.com/goccy/go-json
 github.com/dgraph-io/badger
+# SQLite is the other embedded store (conduit-commons/database/sqlite). Its
+# version moves transitively: apache/arrow-go raised it from v1.46.1 to v1.61.1
+# with the S3 connector bump of 2026-12-21. libc is the C runtime it links.
+modernc.org/sqlite
+modernc.org/libc
 
 # Pipeline configuration is a public contract and this parser defines it.
 github.com/conduitio/yaml

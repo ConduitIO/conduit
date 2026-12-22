@@ -36,6 +36,9 @@ type fixture struct {
 	open              func(ctx context.Context, dir string) (database.DB, error)
 }
 
+// sqliteModule is the SQLite driver module whose version a fixture records.
+const sqliteModule = "modernc.org/sqlite"
+
 var fixtures = []fixture{
 	{
 		dir:       "testdata/badger-v4.9.1",
@@ -47,8 +50,19 @@ var fixtures = []fixture{
 	},
 	{
 		dir:       "testdata/sqlite-v1.38.0",
-		module:    "modernc.org/sqlite",
+		module:    sqliteModule,
 		writtenBy: "v1.38.0",
+		open: func(ctx context.Context, dir string) (database.DB, error) {
+			return sqlite.New(ctx, zerolog.Nop(), filepath.Join(dir, "conduit.db"), SQLiteTable)
+		},
+	},
+	// sqlite v1.46.1 is what conduit wrote before the built-in connector bump
+	// of 2026-12-21 raised it to v1.61.1 (through apache/arrow-go, which the
+	// S3 connector's Parquet reader needs). This is that upgrade.
+	{
+		dir:       "testdata/sqlite-v1.46.1",
+		module:    sqliteModule,
+		writtenBy: "v1.46.1",
 		open: func(ctx context.Context, dir string) (database.DB, error) {
 			return sqlite.New(ctx, zerolog.Nop(), filepath.Join(dir, "conduit.db"), SQLiteTable)
 		},

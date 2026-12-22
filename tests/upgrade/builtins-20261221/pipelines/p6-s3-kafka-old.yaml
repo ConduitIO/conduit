@@ -1,0 +1,24 @@
+version: "2.2"
+pipelines:
+  - id: p6-s3-kafka
+    status: running
+    description: s3 source (listing mode) -> kafka, as stored by the old release (no cdc.allowLossyListing)
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:s3
+        settings:
+          aws.bucket: upgsrc
+          aws.region: us-east-1
+          aws.accessKeyId: upgkey
+          aws.secretAccessKey: upgsecret1234
+          aws.endpoint: http://127.0.0.1:56833
+          aws.pathStyle: "true"
+          prefix: s6/
+          pollingPeriod: 1s
+      - id: dst
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: 127.0.0.1:56832
+          topic: s3cdc
