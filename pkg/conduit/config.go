@@ -263,8 +263,8 @@ type Config struct {
 		// Conduit cannot answer from its store (#3816).
 		Lifecycle struct {
 			// ConfirmFirstStart lists source connector IDs the operator
-			// confirms have never started. Such a source was created before
-			// this Conduit began recording connector starts and has no stored
+			// confirms have never started. Such a source was not created by a
+			// Conduit version that records connector starts and has no stored
 			// position, so Conduit cannot tell it from one an older version
 			// started; without the confirmation it refuses to start with
 			// connector.lifecycle_provenance_unknown rather than send the

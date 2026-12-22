@@ -140,9 +140,15 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 	// Read the previous value and set the new one in one critical section, so
 	// both are ordered with every other writer and with Snapshot readers.
 	var prev, set Config
-	var normalized bool
+	var normalized, wasPending bool
 	i.mutate(func() {
 		prev = i.LastActiveConfig
+		wasPending = i.FirstStartPending
+		// Invariant 3 (#3816): the start is recorded below, so the connector
+		// is no longer pending; a record that stayed pending would read as
+		// unstarted again and repeat "created".
+		// guard: connector-active-config-clears-first-start-pending tests=^TestSource_Open_PendingWriteFails_StaysPending$
+		i.FirstStartPending = false
 		// A start with no settings is recorded with an empty map, in Config
 		// as well as in LastActiveConfig (#3816): nil LastActiveConfig
 		// settings mean "never started", and an older Conduit that reads
@@ -169,7 +175,7 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 	i.activeConfigWrite = finished
 	go func() {
 		defer close(finished)
-		result = i.writeActiveConfig(prev, set, normalized)
+		result = i.writeActiveConfig(prev, set, normalized, wasPending)
 	}()
 
 	var err error
@@ -201,7 +207,7 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 // flushes, and waits for this connector's outcome. On failure it puts prev
 // back in memory, unless something else replaced set meanwhile. It may run
 // long after Open gave up; it takes no instance lock.
-func (i *Instance) writeActiveConfig(prev, set Config, normalized bool) error {
+func (i *Instance) writeActiveConfig(prev, set Config, normalized, wasPending bool) error {
 	done := make(chan error, 1) // buffered: the callback must never block the persister
 	// A detached context, as Teardown and ConnectorStopped do: the flush
 	// carries other connectors' writes, and a canceled ctx would fail theirs
@@ -219,6 +225,7 @@ func (i *Instance) writeActiveConfig(prev, set Config, normalized bool) error {
 		i.mutate(func() {
 			if configEqual(i.LastActiveConfig, set) {
 				i.LastActiveConfig = prev
+				i.FirstStartPending = wasPending
 				if normalized && configEqual(i.Config, set) {
 					i.Config.Settings = nil // as the store still holds it
 				}

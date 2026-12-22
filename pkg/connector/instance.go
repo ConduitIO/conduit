@@ -66,11 +66,20 @@ type Instance struct {
 	// the connector. If Config and LastActiveConfig are not the same, the
 	// connector will trigger a connector lifecycle event.
 	LastActiveConfig Config
+	// FirstStartPending is set by Service.Create and cleared by the start
+	// that records LastActiveConfig: it is this version's positive evidence
+	// that the connector has never started, so its first start may send
+	// "created". A source with no LastActiveConfig, no position and no
+	// FirstStartPending is refused instead (lifecycle_provenance.go, #3816).
+	// While it is set, the store record carries LastActiveConfig equal to
+	// Config, so an older version that opens the store sends no event
+	// (Store.encode).
+	FirstStartPending bool `json:",omitempty"`
 
 	// dataMu guards the fields that change after the instance is published and
 	// that the API, export and the store read while a writer may be changing
-	// them: Plugin, Config, ProcessorIDs, State, UpdatedAt and
-	// LastActiveConfig. ID, Type, PipelineID, ProvisionedBy and CreatedAt never
+	// them: Plugin, Config, ProcessorIDs, State, UpdatedAt,
+	// LastActiveConfig and FirstStartPending. ID, Type, PipelineID, ProvisionedBy and CreatedAt never
 	// change. Writers go through mutate, readers through Snapshot (or
 	// Store.PrepareSet); see instance_data.go for the rules and the lock order.
 	// It is separate from the embedded RWMutex on purpose: that one is held
@@ -109,10 +118,9 @@ type Instance struct {
 	// A process restart therefore loads the instance without it.
 	deleteHookRan bool
 
-	// lifecycleTracking says when Conduit began recording connector starts,
-	// and which connectors an operator confirmed have never started. Set by
-	// the Service (Init, Create); nil for an instance built
-	// elsewhere. See lifecycle_provenance.go (#3816).
+	// lifecycleTracking carries which connectors an operator confirmed have
+	// never started. Set by the Service (Init, Create); nil for an instance
+	// built elsewhere, which skips the provenance check. See lifecycle_provenance.go (#3816).
 	lifecycleTracking *lifecycleTracking
 
 	// activeConfigPersistTimeout overrides DefaultActiveConfigPersistTimeout

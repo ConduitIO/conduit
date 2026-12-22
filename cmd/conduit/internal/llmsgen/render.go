@@ -284,9 +284,9 @@ func renderLLMSTxt(d generatedData) string {
 		"logged as a warning on every start. Off by default.\n")
 	b.WriteString("- [Source lifecycle provenance unknown](https://github.com/ConduitIO/conduit/blob/main/docs/operations/connector-lifecycle-provenance-unknown.md): " +
 		"every connector start is recorded before the plugin opens, so a source gets the \"created\" lifecycle event only on its first start. " +
-		"A source created before Conduit began recording starts, with no stored position and no recorded start, is refused with " +
-		"`connector.lifecycle_provenance_unknown` (the pipeline degrades) instead of getting \"created\". Recreate the connector, or list its ID in " +
-		"`connectors.lifecycle.confirm-first-start` if it has never started. Off by default.\n\n")
+		"A source this Conduit did not create (created by an older version, before an upgrade or during a downgrade), with no stored position " +
+		"and no recorded start, is refused with `connector.lifecycle_provenance_unknown` (the pipeline degrades) instead of getting \"created\". " +
+		"Recreate the connector, or list its ID in `connectors.lifecycle.confirm-first-start` if it has never started; that list is empty by default.\n\n")
 
 	// Static, like Deployment: a runbook link and the exit codes, which no code
 	// path here derives.

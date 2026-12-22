@@ -59,11 +59,9 @@ type Service struct {
 	// confirmedFirstStarts are the connector IDs listed in
 	// connectors.lifecycle.confirm-first-start (WithFirstStartConfirmations).
 	confirmedFirstStarts []string
-	// tracking is built by Init and attached to every instance (wire). nil
-	// until Init ran.
+	// tracking is built by NewService and attached to every instance it
+	// hands out (wire).
 	tracking *lifecycleTracking
-	// now is time.Now, replaceable in tests.
-	now func() time.Time
 }
 
 // ServiceOption configures a Service at construction.
@@ -87,7 +85,7 @@ func WithRecoveryBound(bound int64) ServiceOption {
 // WithFirstStartConfirmations sets the connector IDs an operator confirms
 // have never started (Conduit config connectors.lifecycle.confirm-first-start).
 // Such a source gets the "created" lifecycle event on its next start even
-// though it was created before Conduit began recording connector starts,
+// though it was not created by a version that records connector starts,
 // instead of being refused with CodeConnectorLifecycleProvenanceUnknown. An ID
 // has no effect on any other connector. See lifecycle_provenance.go (#3816).
 func WithFirstStartConfirmations(ids []string) ServiceOption {
@@ -101,10 +99,13 @@ func NewService(logger log.CtxLogger, db database.DB, persister *Persister, opts
 		store:      NewStore(db, logger),
 		connectors: make(map[string]*Instance),
 		persister:  persister,
-		now:        time.Now,
 	}
 	for _, o := range opts {
 		o(s)
+	}
+	s.tracking = &lifecycleTracking{confirmed: make(map[string]bool, len(s.confirmedFirstStarts))}
+	for _, id := range s.confirmedFirstStarts {
+		s.tracking.confirmed[id] = true
 	}
 	return s
 }
@@ -131,17 +132,6 @@ func (s *Service) Init(ctx context.Context) error {
 		}
 	}
 
-	// Invariant 3 (#3816): the marker is read (or written, on the first boot
-	// of this version) before any connector can start, and a store error
-	// fails Init: without it a start cannot tell whether "created" is safe.
-	since, trackErr := loadLifecycleTracking(ctx, s.logger, s.store.db, connectors, s.now())
-	if trackErr != nil {
-		return trackErr
-	}
-	s.tracking = &lifecycleTracking{since: since, confirmed: make(map[string]bool, len(s.confirmedFirstStarts))}
-	for _, id := range s.confirmedFirstStarts {
-		s.tracking.confirmed[id] = true
-	}
 	reportConfirmations(ctx, s.logger, s.tracking, connectors)
 
 	// The instances are set up before the map is published, so nobody sees a
@@ -162,8 +152,8 @@ func (s *Service) Init(ctx context.Context) error {
 func (s *Service) wire(conn *Instance) {
 	conn.settingsResolver = s.settingsResolver
 	conn.engineSettings = s.engineSettings
-	// Invariant 3 (#3816): every instance the service hands out can tell
-	// whether it was created before Conduit began recording starts.
+	// Invariant 3 (#3816): every instance the service hands out refuses a
+	// "created" whose safety its record cannot show, unless confirmed.
 	// guard: connector-service-attaches-lifecycle-tracking tests=^TestService_AttachesLifecycleTracking$
 	conn.lifecycleTracking = s.tracking
 }
@@ -335,6 +325,11 @@ func (s *Service) Create(
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
+	// Invariant 3 (#3816): this version records the connector's first start,
+	// so until then "created" is safe. A connector created by any other
+	// version lacks the flag and is refused instead (lifecycle_provenance.go).
+	// guard: connector-service-create-marks-first-start-pending tests=^TestService_AttachesLifecycleTracking$
+	conn.FirstStartPending = true
 	conn.Init(s.logger, s.persister)
 	s.wire(conn)
 

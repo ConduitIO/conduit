@@ -109,6 +109,15 @@ func (h *provHarness) startRefused(extra ...string) {
 	h.t.Fatalf("the source neither started nor was refused\n%s", c.diagnostics())
 }
 
+// oldStartKill runs v0.23.0's start decision on the stored source and
+// SIGKILLs it before it writes anything.
+func (h *provHarness) oldStartKill() {
+	h.t.Helper()
+	c := spawnChildWithEnv(h.t, h.env("old-start"))
+	c.waitForMarker(h.t, markerProvReading, 60*time.Second)
+	c.sigkill(h.t)
+}
+
 func (h *provHarness) wantCreated(want int, when string) {
 	h.t.Helper()
 	if got := countCreated(h.t, h.logPath); got != want {
@@ -119,7 +128,7 @@ func (h *provHarness) wantCreated(want int, when string) {
 // TestUpgrade_PreTrackingSourceNoAck_RefusedNotCreated: an older Conduit ran
 // the source and acked nothing. This version's first boot must not send
 // "created"; it refuses with the coded error, on that boot and on the next
-// one (the marker is written once, not at every boot).
+// one.
 func TestUpgrade_PreTrackingSourceNoAck_RefusedNotCreated(t *testing.T) {
 	h := newProvHarness(t)
 	h.run("seed-old")
@@ -141,8 +150,8 @@ func TestUpgrade_UnimplementedPluginNoAck_NoSecondCreated(t *testing.T) {
 	h.wantCreated(0, "after the plugin upgrade")
 }
 
-// TestUpgrade_PostTrackingNewSource_CreatedOnce: a source created after this
-// version's first boot gets "created" on its first start, as every new
+// TestUpgrade_PostTrackingNewSource_CreatedOnce: a source this version
+// creates gets "created" on its first start, as every new
 // pipeline must (a Postgres or Kinesis source sets up on it), and not again
 // after a kill.
 func TestUpgrade_PostTrackingNewSource_CreatedOnce(t *testing.T) {
@@ -185,16 +194,31 @@ func TestUpgrade_PreTrackingSource_ConfirmRemedy(t *testing.T) {
 	h.wantCreated(1, "restart, confirmation removed")
 }
 
-// TestUpgrade_DowngradeThenReupgrade_Refused: this version booted (marker
-// written), then an older one ran on the store and created and started a
-// source without recording it. Back on this version, the source is created
-// after the marker, so only the missing pipeline stamp shows that it may have
-// run: it must be refused, not sent "created".
+// TestUpgrade_DowngradeThenReupgrade_Refused: this version booted, then an
+// older one ran on the store and created and started a source without
+// recording it. Back on this version, the source has no FirstStartPending
+// (this version did not create it), so it may have run: it must be refused,
+// not sent "created".
 func TestUpgrade_DowngradeThenReupgrade_Refused(t *testing.T) {
 	h := newProvHarness(t)
 	h.run("boot")
-	time.Sleep(10 * time.Millisecond) // the downgraded version's records are created after the marker
 	h.run("seed-downgraded")
 	h.startRefused()
 	h.wantCreated(0, "after the re-upgrade")
+}
+
+// TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce: this version
+// creates a source and does not start it. Conduit is downgraded to v0.23.0,
+// which opens the source (sending "created" if its view of the record says
+// the source never started), reads, and is SIGKILLed before its asynchronous
+// LastActiveConfig write. Back on this version, the source must not get
+// "created" a second time: in total the plugin gets it at most once.
+func TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce(t *testing.T) {
+	h := newProvHarness(t)
+	h.run("create")
+	h.oldStartKill()
+	h.startReadKill()
+	h.wantCreated(1, "v0.23.0 start killed, then this version's start")
+	h.startReadKill()
+	h.wantCreated(1, "restart after a kill")
 }

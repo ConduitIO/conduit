@@ -162,14 +162,15 @@ func (s *Store) PrepareSet(id string, instance *Instance) (func(context.Context)
 			Name:     instance.Config.Name,
 			Settings: instance.Config.Settings,
 		},
-		PipelineID:       instance.PipelineID,
-		Plugin:           instance.Plugin,
-		ProcessorIDs:     instance.ProcessorIDs,
-		ProvisionedBy:    instance.ProvisionedBy,
-		State:            instance.State,
-		CreatedAt:        instance.CreatedAt,
-		UpdatedAt:        instance.UpdatedAt,
-		LastActiveConfig: instance.LastActiveConfig,
+		PipelineID:        instance.PipelineID,
+		Plugin:            instance.Plugin,
+		ProcessorIDs:      instance.ProcessorIDs,
+		ProvisionedBy:     instance.ProvisionedBy,
+		State:             instance.State,
+		CreatedAt:         instance.CreatedAt,
+		UpdatedAt:         instance.UpdatedAt,
+		LastActiveConfig:  instance.LastActiveConfig,
+		FirstStartPending: instance.FirstStartPending,
 	}
 	unlock()
 
@@ -264,7 +265,21 @@ func (*Store) trimKeyPrefix(key string) string {
 }
 
 // encode a connector from Connector to []byte.
+//
+// A connector whose first start is pending is written with LastActiveConfig
+// equal to its Config (#3816): an older Conduit that opens the store compares
+// the two as equal and sends no lifecycle event, so it cannot send "created"
+// and then lose the record of it (it writes LastActiveConfig asynchronously).
+// decode reverses it while FirstStartPending is set; an older version drops
+// FirstStartPending when it rewrites the record, and the copy then reads as a
+// recorded start. c must be a copy the caller owns (PrepareSet).
 func (*Store) encode(c *Instance) ([]byte, error) {
+	if c.FirstStartPending {
+		// Invariant 3 (#3816): an older version must not see a pending
+		// connector as one that never started.
+		// guard: connector-store-pending-start-hides-created-from-older-versions tests=^TestStore_FirstStartPending_OlderVersionSendsNoEvent$
+		c.LastActiveConfig = c.Config
+	}
 	b, err := json.Marshal(c)
 	if err != nil {
 		return nil, err
@@ -280,6 +295,13 @@ func (s *Store) decode(raw []byte) (*Instance, error) {
 	err := json.Unmarshal(raw, &conn)
 	if err != nil {
 		return nil, err
+	}
+	// Invariant 3 (#3816): the LastActiveConfig of a pending connector is the
+	// copy encode wrote for older versions, not a recorded start; keeping it
+	// would withhold "created" from a new pipeline's first start.
+	// guard: connector-store-pending-start-reads-unstarted tests=^TestStore_FirstStartPending_OlderVersionSendsNoEvent$
+	if conn.FirstStartPending {
+		conn.LastActiveConfig = Config{}
 	}
 
 	if conn.State != nil {

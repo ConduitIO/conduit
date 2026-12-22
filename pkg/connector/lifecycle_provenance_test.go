@@ -26,7 +26,6 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
-	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	"github.com/conduitio/conduit/pkg/plugin/connector/mock"
 	"github.com/goccy/go-json"
@@ -35,17 +34,19 @@ import (
 )
 
 // Tests for #3816: every start is recorded, whatever the plugin answers, and
-// a source created before Conduit began recording starts that has no position
-// and no recorded start is refused instead of getting "created".
+// a source that this version did not create, with no position and no
+// recorded start, is refused instead of getting "created".
 
-// trackSince attaches a lifecycle tracking that began at since, as
-// Service.Init would.
-func trackSince(inst *Instance, since time.Time, confirmed ...string) {
-	t := &lifecycleTracking{since: since, confirmed: map[string]bool{}}
+// track attaches the confirmations a Service would, and sets
+// FirstStartPending as Service.Create does (pending) or as an older version
+// leaves it (not pending).
+func track(inst *Instance, pending bool, confirmed ...string) {
+	t := &lifecycleTracking{confirmed: map[string]bool{}}
 	for _, id := range confirmed {
 		t.confirmed[id] = true
 	}
 	inst.lifecycleTracking = t
+	inst.FirstStartPending = pending
 }
 
 // TestSource_Open_UnimplementedLifecycle_RecordsStart is the "going forward"
@@ -145,8 +146,37 @@ func TestDestination_Open_UnimplementedLifecycle_RecordsStart(t *testing.T) {
 	is.NoErr(dest.Teardown(ctx))
 }
 
+// TestDestination_Open_SettingsRemoved_NoDeletedAtStart is the destination
+// twin of TestSource_Open_SettingsRemoved_NoDeletedAtStart.
+func TestDestination_Open_SettingsRemoved_NoDeletedAtStart(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	dest, destMock := newTestDestinationWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	dest.Instance.LastActiveConfig = Config{Name: "test-name", Settings: map[string]string{"foo": "bar"}}
+	dest.Instance.Config.Settings = nil
+
+	destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil)
+	destMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.DestinationLifecycleOnUpdatedRequest{
+		ConfigBefore: map[string]string{"foo": "bar"},
+		ConfigAfter:  map[string]string{},
+	}).Return(pconnector.DestinationLifecycleOnUpdatedResponse{}, nil)
+	destMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, nil)
+	stream := &builtin.InMemoryDestinationRunStream{}
+	destMock.EXPECT().NewStream().Return(stream)
+	destMock.EXPECT().Run(gomock.Any(), stream).DoAndReturn(func(ctx context.Context, _ pconnector.DestinationRunStream) error {
+		stream.Init(ctx)
+		return nil
+	})
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
+
+	is.NoErr(dest.Open(ctx))
+	is.NoErr(dest.Teardown(ctx))
+}
+
 // TestSource_Open_PreTrackingWithoutPositionOrStart_Refuses is the "existing
-// connectors" half of #3816: a source created before tracking began, with no
+// connectors" half of #3816: a source this version did not create, with no
 // position and no recorded start, may have run under an older version.
 // "created" is not sent, the plugin is not opened, nothing is written, and the
 // error is coded, fatal and names both remedies.
@@ -156,8 +186,7 @@ func TestSource_Open_PreTrackingWithoutPositionOrStart_Refuses(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
-	src.Instance.CreatedAt = time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
-	trackSince(src.Instance, time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC))
+	track(src.Instance, false)
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
 	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
@@ -185,8 +214,7 @@ func TestSource_Open_PreTrackingConfirmed_DeliversCreatedOnce(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
-	src.Instance.CreatedAt = time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
-	trackSince(src.Instance, time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), src.Instance.ID)
+	track(src.Instance, false, src.Instance.ID)
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).Times(2)
 	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
@@ -211,8 +239,7 @@ func TestSource_Open_ConfirmationOfAnotherConnector_StillRefuses(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(&inmemory.DB{}))
-	src.Instance.CreatedAt = time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
-	trackSince(src.Instance, time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), "some-other-connector")
+	track(src.Instance, false, "some-other-connector")
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
 	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
@@ -220,8 +247,8 @@ func TestSource_Open_ConfirmationOfAnotherConnector_StillRefuses(t *testing.T) {
 	is.Equal(conduiterr.ReasonOf(src.Open(ctx)), CodeConnectorLifecycleProvenanceUnknown.String())
 }
 
-// TestSource_Open_PostTracking_DeliversCreated: a source created after
-// tracking began, with nothing recorded, has never started: it gets
+// TestSource_Open_PostTracking_DeliversCreated: a source this version created
+// (FirstStartPending), with nothing recorded, has never started: it gets
 // "created", as every new pipeline's first start must.
 func TestSource_Open_PostTracking_DeliversCreated(t *testing.T) {
 	is := is.New(t)
@@ -229,9 +256,7 @@ func TestSource_Open_PostTracking_DeliversCreated(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
-	since := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
-	src.Instance.CreatedAt = since.Add(time.Nanosecond)
-	trackSince(src.Instance, since)
+	track(src.Instance, true)
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
 	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
@@ -245,16 +270,16 @@ func TestSource_Open_PostTracking_DeliversCreated(t *testing.T) {
 }
 
 // TestSource_Open_PreTrackingWithPosition_Backfills: a stored position is
-// evidence of a run, so the #3814 backfill still applies before tracking.
+// evidence of a run, so the #3814 backfill still applies to a source this
+// version did not create.
 func TestSource_Open_PreTrackingWithPosition_Backfills(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
-	src.Instance.CreatedAt = time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
 	src.Instance.State = SourceState{Position: opencdc.Position("p1")}
-	trackSince(src.Instance, time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC))
+	track(src.Instance, false)
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
 	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p1")}).
@@ -277,8 +302,7 @@ func TestSource_Open_PreTrackingNoSettings_NotRefused(t *testing.T) {
 	db := &inmemory.DB{}
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
 	src.Instance.Config.Settings = nil
-	src.Instance.CreatedAt = time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
-	trackSince(src.Instance, time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC))
+	track(src.Instance, false)
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
 	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
@@ -320,25 +344,9 @@ func TestSource_NoSettingsThenSettings_GetsUpdatedNotCreated(t *testing.T) {
 	is.NoErr(src.Teardown(ctx))
 }
 
-// newTrackingService returns a Service over db whose clock reads now.
-func newTrackingService(db database.DB, now time.Time, opts ...ServiceOption) *Service {
-	s := NewService(log.Nop(), db, newLifecycleTestPersister(db), opts...)
-	s.now = func() time.Time { return now }
-	return s
-}
-
-// readMarker returns the stored tracking record.
-func readMarker(ctx context.Context, t *testing.T, db database.DB) trackingRecord {
-	t.Helper()
-	raw, err := db.Get(ctx, lifecycleTrackingKey)
-	if err != nil {
-		t.Fatalf("read marker: %v", err)
-	}
-	var rec trackingRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		t.Fatalf("decode marker: %v", err)
-	}
-	return rec
+// newTrackingService returns a Service over db.
+func newTrackingService(db database.DB, opts ...ServiceOption) *Service {
+	return NewService(log.Nop(), db, newLifecycleTestPersister(db), opts...)
 }
 
 // seedConnector stores a source connector as an older version would have
@@ -355,175 +363,133 @@ func seedConnector(ctx context.Context, t *testing.T, db database.DB, id, pipeli
 	}
 }
 
-// TestLifecycleTracking_FirstBootWritesMarker: the first Init writes the
-// marker; later Inits read it and never move it, so a connector created
-// between two boots stays post-tracking.
-func TestLifecycleTracking_FirstBootWritesMarker(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &inmemory.DB{}
-	boot1 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	seedConnector(ctx, t, db, "old", "p", boot1.Add(-time.Hour))
-
-	is.NoErr(newTrackingService(db, boot1).Init(ctx))
-	rec := readMarker(ctx, t, db)
-	is.Equal(rec.Since, boot1)
-	is.Equal(rec.Reason, trackingReasonFirstBoot)
-	is.Equal(rec.Version, 1)
-
-	s2 := newTrackingService(db, boot1.Add(48*time.Hour))
-	is.NoErr(s2.Init(ctx))
-	is.Equal(readMarker(ctx, t, db).Since, boot1)
-	inst, err := s2.Get(ctx, "old")
-	is.NoErr(err)
-	is.True(inst.lifecycleTracking.provenanceUnknown(inst))
+// v023Record is what v0.23.0 reads from a connector record to decide the
+// lifecycle event at a start (Source.Open: triggerLifecycleEvent with
+// LastActiveConfig.Settings and Config.Settings), decoded with encoding/json
+// as its Store.decode does (unknown fields ignored).
+type v023Record struct {
+	Config           struct{ Settings map[string]string }
+	LastActiveConfig struct{ Settings map[string]string }
 }
 
-// TestLifecycleTracking_SinceCoversFutureCreatedAt: a connector whose
-// CreatedAt is ahead of the clock at the first boot (the clock was ahead when
-// it was created) is still pre-tracking.
-func TestLifecycleTracking_SinceCoversFutureCreatedAt(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &inmemory.DB{}
-	boot := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	seedConnector(ctx, t, db, "ahead", "p", boot.Add(3*time.Hour))
-
-	s := newTrackingService(db, boot)
-	is.NoErr(s.Init(ctx))
-	is.Equal(readMarker(ctx, t, db).Since, boot.Add(3*time.Hour))
-	inst, err := s.Get(ctx, "ahead")
-	is.NoErr(err)
-	is.True(inst.lifecycleTracking.provenanceUnknown(inst))
-}
-
-// TestLifecycleTracking_UnreadableMarkerRebases: a marker that cannot be
-// decoded is replaced by one at now, so every existing connector is
-// pre-tracking (it can only refuse more, never send "created" wrongly).
-func TestLifecycleTracking_UnreadableMarkerRebases(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &inmemory.DB{}
-	boot := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	seedConnector(ctx, t, db, "c", "p", boot.Add(-time.Minute))
-	is.NoErr(db.Set(ctx, lifecycleTrackingKey, []byte("\x00not json")))
-
-	s := newTrackingService(db, boot)
-	is.NoErr(s.Init(ctx))
-	rec := readMarker(ctx, t, db)
-	is.Equal(rec.Since, boot)
-	is.Equal(rec.Reason, trackingReasonUnreadable)
-	inst, err := s.Get(ctx, "c")
-	is.NoErr(err)
-	is.True(inst.lifecycleTracking.provenanceUnknown(inst))
-}
-
-// TestLifecycleTracking_DowngradeRebases: a source created after the marker,
-// with no position and no recorded start, whose pipeline record lacks the
-// stamp this version writes, was touched by a version that does not record
-// starts (a downgrade and re-upgrade): that version may have started it. The
-// marker moves to now and the source is refused like any pre-tracking one.
-func TestLifecycleTracking_DowngradeRebases(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &inmemory.DB{}
-	boot1 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	is.NoErr(newTrackingService(db, boot1).Init(ctx))
-
-	// While downgraded: an older version created a pipeline and a source in
-	// it (no stamp on its pipeline record) and may have run it.
-	created := boot1.Add(time.Hour)
-	seedConnector(ctx, t, db, "during-downgrade", "old-pipeline", created)
-	is.NoErr(db.Set(ctx, pipelineStoreKeyPrefix+"old-pipeline", []byte(`{"ID":"old-pipeline","Status":2}`)))
-
-	boot2 := boot1.Add(2 * time.Hour)
-	s := newTrackingService(db, boot2)
-	is.NoErr(s.Init(ctx))
-	rec := readMarker(ctx, t, db)
-	is.Equal(rec.Since, boot2)
-	is.Equal(rec.Reason, trackingReasonDowngrade)
-	inst, err := s.Get(ctx, "during-downgrade")
-	is.NoErr(err)
-	is.True(inst.lifecycleTracking.provenanceUnknown(inst))
-}
-
-// TestLifecycleTracking_StampedPipelineDoesNotRebase: the same source, with a
-// pipeline record this version wrote, is a genuinely new connector: no rebase,
-// and its first start gets "created".
-func TestLifecycleTracking_StampedPipelineDoesNotRebase(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &inmemory.DB{}
-	boot1 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	is.NoErr(newTrackingService(db, boot1).Init(ctx))
-
-	created := boot1.Add(time.Hour)
-	seedConnector(ctx, t, db, "new", "new-pipeline", created)
-	ps := pipeline.NewStore(db)
-	is.NoErr(ps.Set(ctx, "new-pipeline", &pipeline.Instance{ID: "new-pipeline", ConnectorIDs: []string{"new"}}))
-
-	s := newTrackingService(db, boot1.Add(2*time.Hour))
-	is.NoErr(s.Init(ctx))
-	rec := readMarker(ctx, t, db)
-	is.Equal(rec.Since, boot1)
-	is.Equal(rec.Reason, trackingReasonFirstBoot)
-	inst, err := s.Get(ctx, "new")
-	is.NoErr(err)
-	is.True(!inst.lifecycleTracking.provenanceUnknown(inst))
-}
-
-// TestLifecycleTracking_PipelineStamp ties the two packages together: a
-// record written by pipeline.Store carries StartsTrackedField, and one
-// without it reads as unstamped.
-func TestLifecycleTracking_PipelineStamp(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &inmemory.DB{}
-	is.NoErr(pipeline.NewStore(db).Set(ctx, "p", &pipeline.Instance{ID: "p"}))
-	ok, err := pipelineRecordStamped(ctx, db, "p")
-	is.NoErr(err)
-	is.True(ok)
-
-	is.NoErr(db.Set(ctx, pipelineStoreKeyPrefix+"q", []byte(`{"ID":"q"}`)))
-	ok, err = pipelineRecordStamped(ctx, db, "q")
-	is.NoErr(err)
-	is.True(!ok)
-
-	ok, err = pipelineRecordStamped(ctx, db, "missing")
-	is.NoErr(err)
-	is.True(!ok)
-}
-
-// TestLifecycleTracking_MarkerReadErrorFailsInit: a store error reading the
-// marker fails Init; no connector is handed out without its provenance.
-func TestLifecycleTracking_MarkerReadErrorFailsInit(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	db := &markerGetFailDB{DB: &inmemory.DB{}}
-	err := newTrackingService(db, time.Now()).Init(ctx)
-	is.True(err != nil)
-}
-
-type markerGetFailDB struct{ database.DB }
-
-func (d *markerGetFailDB) Get(ctx context.Context, key string) ([]byte, error) {
-	if key == lifecycleTrackingKey {
-		return nil, cerrors.New("injected read failure")
+// v023SendsEvent is v0.23.0's decision: an event is sent when its isEqual
+// (source.go:1475) says the two settings maps differ.
+func v023SendsEvent(r v023Record) bool {
+	a, b := r.LastActiveConfig.Settings, r.Config.Settings
+	if len(a) != len(b) || (a != nil) != (b != nil) {
+		return true
 	}
-	return d.DB.Get(ctx, key)
+	for k, v := range a {
+		if w, ok := b[k]; !ok || v != w {
+			return true
+		}
+	}
+	return false
+}
+
+// TestStore_FirstStartPending_OlderVersionSendsNoEvent: a connector this
+// version created and has not started is stored so that v0.23.0, opening the
+// store after a downgrade, sends it no lifecycle event at all. v0.23.0 writes
+// LastActiveConfig asynchronously, so a "created" it sent could be lost by a
+// SIGKILL and sent again by this version after the source had read (#3816).
+// This version still reads the connector as pending, with no LastActiveConfig.
+func TestStore_FirstStartPending_OlderVersionSendsNoEvent(t *testing.T) {
+	for _, settings := range []map[string]string{{"foo": "bar"}, {}, nil} {
+		is := is.New(t)
+		ctx := context.Background()
+		db := &inmemory.DB{}
+		store := NewStore(db, log.Nop())
+		inst := &Instance{
+			ID: "c", Type: TypeSource, PipelineID: "p", Plugin: "test-plugin",
+			Config: Config{Name: "c", Settings: settings}, FirstStartPending: true,
+		}
+		is.NoErr(store.Set(ctx, "c", inst))
+
+		raw, err := db.Get(ctx, "connector:instance:c")
+		is.NoErr(err)
+		var old v023Record
+		is.NoErr(json.Unmarshal(raw, &old))
+		is.True(!v023SendsEvent(old)) // no "created" from v0.23.0
+
+		got, err := store.Get(ctx, "c")
+		is.NoErr(err)
+		is.True(got.FirstStartPending)
+		is.Equal(got.LastActiveConfig, Config{})
+		is.Equal(inst.LastActiveConfig, Config{}) // the caller's instance is not changed
+	}
+}
+
+// TestStore_FirstStartPendingDropped_ReadsAsStarted: an older version that
+// rewrites a pending connector's record drops FirstStartPending and keeps the
+// LastActiveConfig copy. This version then reads a recorded start: the source
+// may have run under the older version, so it never gets "created".
+func TestStore_FirstStartPendingDropped_ReadsAsStarted(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	is.NoErr(db.Set(ctx, "connector:instance:test-connector-id", []byte(
+		`{"ID":"test-connector-id","Type":1,"Config":{"Name":"test-name","Settings":{"foo":"bar"}},`+
+			`"Plugin":"test-plugin","LastActiveConfig":{"Name":"test-name","Settings":{"foo":"bar"}}}`)))
+	stored, err := NewStore(db, log.Nop()).Get(ctx, "test-connector-id")
+	is.NoErr(err)
+	is.True(!stored.FirstStartPending)
+
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	src.Instance.LastActiveConfig = stored.LastActiveConfig
+	src.Instance.Config = stored.Config
+	track(src.Instance, false)
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.Open(ctx)) // no lifecycle call expected
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Open_PendingWriteFails_StaysPending: when the record of a
+// pending connector's first start cannot be written, it stays pending, so
+// the retry is still a first start and not a refusal.
+func TestSource_Open_PendingWriteFails_StaysPending(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &faultyStoreDB{DB: &inmemory.DB{}, failID: "test-connector-id", setErr: cerrors.New("injected store failure")}
+	db.setArmed.Store(true)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	track(src.Instance, true)
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).Times(2)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil).Times(2)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).Times(2)
+
+	is.Equal(conduiterr.ReasonOf(src.Open(ctx)), CodeConnectorStatePersistFailed.String())
+	is.True(src.Instance.FirstStartPending)
+
+	db.setArmed.Store(false)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	is.NoErr(src.Open(ctx))
+	is.True(!src.Instance.FirstStartPending)
+	stored, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+	is.NoErr(err)
+	is.True(!stored.FirstStartPending)
+	is.Equal(stored.LastActiveConfig, src.Instance.Config)
+	is.NoErr(src.Teardown(ctx))
 }
 
 // TestService_AttachesLifecycleTracking: instances loaded by Init and made by
-// Create carry the tracking; without it a pre-tracking source would get
-// "created".
+// Create carry the tracking (without it the check is skipped and a source an
+// older version created would get "created"), and Create marks its connector
+// FirstStartPending.
 func TestService_AttachesLifecycleTracking(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
 	db := &inmemory.DB{}
-	boot := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	seedConnector(ctx, t, db, "old", "p", boot.Add(-time.Hour))
+	seedConnector(ctx, t, db, "old", "p", time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC))
 
-	s := newTrackingService(db, boot)
+	s := newTrackingService(db)
 	is.NoErr(s.Init(ctx))
 	loaded, err := s.Get(ctx, "old")
 	is.NoErr(err)
@@ -534,6 +500,8 @@ func TestService_AttachesLifecycleTracking(t *testing.T) {
 		Config{Name: "new", Settings: map[string]string{"foo": "bar"}}, ProvisionTypeAPI)
 	is.NoErr(err)
 	is.True(created.lifecycleTracking != nil)
+	is.True(created.FirstStartPending)
+	is.True(!created.lifecycleTracking.provenanceUnknown(created))
 }
 
 // TestService_PreTrackingSource_RecreateGetsCreated is the recreate remedy at
@@ -544,10 +512,9 @@ func TestService_PreTrackingSource_RecreateGetsCreated(t *testing.T) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
-	boot := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	seedConnector(ctx, t, db, "old", "p", boot.Add(-time.Hour))
+	seedConnector(ctx, t, db, "old", "p", time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC))
 
-	s := newTrackingService(db, boot)
+	s := newTrackingService(db)
 	is.NoErr(s.Init(ctx))
 	srcMock := mock.NewSourcePlugin(ctrl)
 	dispenser := mock.NewDispenser(ctrl)

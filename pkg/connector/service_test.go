@@ -65,7 +65,10 @@ func TestService_Init_Success(t *testing.T) {
 	is.Equal(len(got), 1)
 	for _, inst := range got {
 		is.True(inst.lifecycleTracking != nil) // attached by Init (#3816)
-		inst.lifecycleTracking = nil           // the first service was never initialized
+		inst.lifecycleTracking = nil           // each service attaches its own
+	}
+	for _, inst := range want {
+		inst.lifecycleTracking = nil
 	}
 	is.Equal(want, got)
 }
@@ -201,6 +204,10 @@ func TestService_CreateSuccess(t *testing.T) {
 			tt.want.UpdatedAt = got.UpdatedAt
 			tt.want.logger = got.logger
 			tt.want.inspector = got.inspector
+			is.True(got.FirstStartPending) // #3816
+			is.True(got.lifecycleTracking != nil)
+			tt.want.FirstStartPending = true
+			tt.want.lifecycleTracking = got.lifecycleTracking
 
 			is.Equal(tt.want, got)
 

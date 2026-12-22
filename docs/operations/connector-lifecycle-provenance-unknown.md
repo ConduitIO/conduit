@@ -7,8 +7,8 @@ Issue: [#3816](https://github.com/ConduitIO/conduit/issues/3816). Design:
 
 A pipeline stops in `degraded` with the error code `connector.lifecycle_provenance_unknown` (gRPC
 `FailedPrecondition`). `conduit pipelines describe <id> --json` shows it at the start of `state.error`. The message
-names the source connector, its plugin and pipeline, when the connector was created, and when this Conduit began
-recording connector starts. The error's `configPath` is `connectors.lifecycle.confirm-first-start`.
+names the source connector, its plugin and pipeline, and when the connector was created. The error's `configPath`
+is `connectors.lifecycle.confirm-first-start`.
 
 ## Diagnosis
 
@@ -16,15 +16,17 @@ A source plugin gets the "created" lifecycle event on its first start, and conne
 Kinesis source with `startFromLatest: true` starts at the tip of the stream, a Vitess source without a snapshot starts
 from the present. On any later start, "created" makes them skip records.
 
-From this version on, Conduit records every source start before the plugin opens. This source was created before
-that (the time is in the message and in the `began recording connector starts` log line of the first boot), has no
-stored position and no recorded start. Either it never started, or an older Conduit started it without recording it
-(an older version without lifecycle events, or a plugin that answered the lifecycle call with `Unimplemented`) and
-no record was acknowledged. Conduit cannot tell the two apart, so it refuses to send "created".
+From this version on, Conduit records every source start before the plugin opens, and marks every connector it
+creates as not started yet. This source was not created by this version (it was created by an older one, before the
+upgrade or during a downgrade), and it has no stored position and no recorded start. Either it never started, or an
+older Conduit started it without recording it (an older version without lifecycle events, or a plugin that answered
+the lifecycle call with `Unimplemented`) and no record was acknowledged. Conduit cannot tell the two apart, so it
+refuses to send "created".
 
-The same refusal follows a downgrade and an upgrade back: if a Conduit version that does not record starts ran on
-the store after this one, the boot logs `a Conduit version that does not record connector starts wrote to this
-store` with the affected sources, and they are refused the same way.
+The same refusal applies after a downgrade and an upgrade back to sources the older version created. Sources this
+version created and the older version started are not refused: the older version sent them no lifecycle event
+(Conduit stores them so that it reads a recorded start). A Kinesis or Vitess source among them then refuses with its
+own start-position error, because it never got "created"; recreate it.
 
 Sources with a stored position are not affected, and neither are sources with no settings, destinations, or sources
 created by this version.
@@ -54,7 +56,8 @@ and has advanced).
    ```
 
    or `--connectors.lifecycle.confirm-first-start=my-pipeline:my-source` (repeatable), or
-   `CONDUIT_CONNECTORS_LIFECYCLE_CONFIRM_FIRST_START`. `conduit config --json` shows the effective value. The boot
+   `CONDUIT_CONNECTORS_LIFECYCLE_CONFIRM_FIRST_START=my-pipeline:my-source,other:source` (comma-separated; spaces do
+   not separate entries). `conduit config --json` shows the effective value. The boot
    logs a warning for the entry, the start logs another, and the source gets "created". The start is recorded, so
    remove the entry once the pipeline runs; the boot warns about entries that no longer do anything.
 

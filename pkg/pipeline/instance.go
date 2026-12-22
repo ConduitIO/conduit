@@ -77,15 +77,6 @@ type Instance struct {
 type encodableInstance struct {
 	*Instance
 	Status Status
-	// ConnectorStartsTracked is written as true on every record this version
-	// stores, and ignored when read. A Conduit version that does not record
-	// connector starts drops it when it rewrites the record (creating the
-	// pipeline, adding a connector, starting or stopping it), which is how
-	// pkg/connector tells, at the next boot, that such a version ran on the
-	// store and may have started a connector without recording it (#3816, see
-	// connector.StartsTrackedField). Its name must stay equal to that
-	// constant (TestLifecycleTracking_PipelineStamp).
-	ConnectorStartsTracked bool `json:",omitempty"`
 }
 
 // Config holds configuration data for building a pipeline.

@@ -29,31 +29,39 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/goccy/go-json"
 	"github.com/rs/zerolog"
 )
 
 // The lifecycle provenance cases (#3816, provenance_sigkill_test.go). Unlike
 // the other children, this one goes through connector.Service, because the
-// decision under test is made from what Service.Init reads and writes: the
-// instance-level tracking marker and the pipeline record stamp.
+// decision under test is made from what Service.Create writes
+// (FirstStartPending) and what Service.Init reads back.
 //
 // Actions (envProvAction):
 //
 //   - "seed-old": write what an older Conduit leaves behind for a source that
 //     ran without acking anything and without recording its start: a
 //     connector record with no LastActiveConfig and no state, created a day
-//     ago, in a pipeline record with no stamp. No Service.Init, so no marker.
+//     ago, without FirstStartPending.
 //   - "start": Service.Init, create the source (and its pipeline record) if
 //     it does not exist, open it, and read one batch without acking. Prints
 //     markerProvReading and blocks until the parent kills it, or prints
 //     markerProvRefused with the error code and exits 0.
 //   - "recreate": Service.Init, delete the source and create it again under
 //     the same ID (the operator's first remedy), then exit.
-//   - "boot": Service.Init only (this version's first boot writes the
-//     marker), then exit.
+//   - "boot": Service.Init only, then exit.
+//   - "create": Service.Init, create the source and its pipeline record
+//     without starting it, then exit.
+//   - "old-start": what v0.23.0 does when it opens the stored source, read
+//     straight from the record v0.23.0 decodes (oldBinaryStart): it sends
+//     "created" when its comparison of LastActiveConfig and Config says so,
+//     reads, and is SIGKILLed before its asynchronous LastActiveConfig write
+//     (v0.23.0 pkg/connector/source.go:363-385) reaches the store. It writes
+//     nothing.
 //   - "seed-downgraded": as "seed-old", but created now: what an older
-//     version leaves when it runs on the store after this version's marker
-//     (a downgrade), before the upgrade back.
+//     version leaves when it creates and runs a source on the store after
+//     this version ran (a downgrade), before the upgrade back.
 //
 // The plugin appends "created" to envOnCreatedLog (fsynced) on every
 // "created" event it handles; with envProvUnimplemented it answers
@@ -84,19 +92,7 @@ func runChildProvenance() {
 	var db database.DB = bdb
 	logger := log.New(zerolog.Nop())
 
-	switch action := os.Getenv(envProvAction); action {
-	case "seed-old":
-		seedOldConnector(ctx, logger, db, time.Now().UTC().Add(-24*time.Hour))
-		fmt.Println(markerProvDone)
-		os.Exit(exitOK)
-	case "seed-downgraded":
-		seedOldConnector(ctx, logger, db, time.Now().UTC())
-		fmt.Println(markerProvDone)
-		os.Exit(exitOK)
-	case "start", "recreate", "boot":
-	default:
-		provFatal(fmt.Errorf("unknown %s %q", envProvAction, action))
-	}
+	runOlderVersionAction(ctx, logger, db, logPath)
 
 	persister := connector.NewPersister(logger, db, effectivePersistDelay(cfg), connector.DefaultPersisterBundleCountThreshold)
 	var opts []connector.ServiceOption
@@ -133,6 +129,12 @@ func runChildProvenance() {
 		os.Exit(exitOK)
 	}
 
+	if os.Getenv(envProvAction) == "create" {
+		createProvSource(ctx, logger, db, svc)
+		fmt.Println(markerProvDone)
+		os.Exit(exitOK)
+	}
+
 	inst, err := svc.Get(ctx, instanceID)
 	if cerrors.Is(err, connector.ErrInstanceNotFound) {
 		inst = createProvSource(ctx, logger, db, svc)
@@ -158,6 +160,26 @@ func runChildProvenance() {
 	}
 	fmt.Printf("%s %d\n", markerProvReading, len(recs))
 	select {} // the parent SIGKILLs this process; nothing is acked
+}
+
+// runOlderVersionAction runs the actions that stand for an older Conduit
+// (they never return) and returns for the ones this version runs.
+func runOlderVersionAction(ctx context.Context, logger log.CtxLogger, db database.DB, logPath string) {
+	switch action := os.Getenv(envProvAction); action {
+	case "seed-old":
+		seedOldConnector(ctx, logger, db, time.Now().UTC().Add(-24*time.Hour))
+		fmt.Println(markerProvDone)
+		os.Exit(exitOK)
+	case "seed-downgraded":
+		seedOldConnector(ctx, logger, db, time.Now().UTC())
+		fmt.Println(markerProvDone)
+		os.Exit(exitOK)
+	case "old-start":
+		oldBinaryStart(ctx, db, logPath)
+	case "start", "recreate", "boot", "create":
+	default:
+		provFatal(fmt.Errorf("unknown %s %q", envProvAction, action))
+	}
 }
 
 // createProvSource creates the source through the Service and writes its
@@ -192,12 +214,53 @@ func seedOldConnector(ctx context.Context, logger log.CtxLogger, db database.DB,
 	if err := connector.NewStore(db, logger).Set(ctx, instanceID, inst); err != nil {
 		provFatal(fmt.Errorf("seed connector: %w", err))
 	}
-	// The pipeline record as an older version encodes it: no stamp.
+	// The pipeline record as an older version encodes it.
 	raw := fmt.Sprintf(`{"ID":%q,"Config":{"Name":%q},"CreatedAt":%q,"ConnectorIDs":[%q],"Status":2}`,
 		instancePipe, instancePipe, created.Format(time.RFC3339Nano), instanceID)
 	if err := db.Set(ctx, "pipeline:instance:"+instancePipe, []byte(raw)); err != nil {
 		provFatal(fmt.Errorf("seed pipeline: %w", err))
 	}
+}
+
+// oldBinaryStart decides the lifecycle event the way v0.23.0 does at a
+// source start (Source.Open: triggerLifecycleEvent(LastActiveConfig.Settings,
+// Config.Settings), with isEqual at pkg/connector/source.go:1475), from the
+// stored record decoded as v0.23.0's Store.decode does (go-json, unknown
+// fields ignored). On "created" the plugin records it; then the
+// source reads and waits to be killed, having written nothing.
+func oldBinaryStart(ctx context.Context, db database.DB, logPath string) {
+	raw, err := db.Get(ctx, "connector:instance:"+instanceID)
+	if err != nil {
+		provFatal(fmt.Errorf("read connector record: %w", err))
+	}
+	var rec struct {
+		Config           struct{ Settings map[string]string }
+		LastActiveConfig struct{ Settings map[string]string }
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		provFatal(fmt.Errorf("decode connector record: %w", err))
+	}
+	last, current := rec.LastActiveConfig.Settings, rec.Config.Settings
+	if !v023IsEqual(last, current) && last == nil && current != nil {
+		if err := appendSynced(logPath, "created\n"); err != nil {
+			provFatal(err)
+		}
+	}
+	fmt.Printf("%s 0\n", markerProvReading)
+	select {} // the parent SIGKILLs this process before any write
+}
+
+// v023IsEqual is v0.23.0's Source.isEqual.
+func v023IsEqual(cfg1, cfg2 map[string]string) bool {
+	if len(cfg1) != len(cfg2) {
+		return false
+	}
+	for k, v := range cfg1 {
+		if w, ok := cfg2[k]; !ok || v != w {
+			return false
+		}
+	}
+	return (cfg1 != nil) == (cfg2 != nil)
 }
 
 func provFatal(err error) {

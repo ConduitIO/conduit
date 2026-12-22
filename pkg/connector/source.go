@@ -1356,10 +1356,11 @@ func (s *Source) run(ctx context.Context) error {
 //   - a stored position: it already ran, so it does not get "created"; its
 //     LastActiveConfig is backfilled with the current config instead
 //     (sourceHasStoredProgress);
-//   - no position, created before Conduit began recording starts: it may
-//     have run under an older version, so it is refused with
-//     CodeConnectorLifecycleProvenanceUnknown unless the operator confirmed
-//     its first start (connectors.lifecycle.confirm-first-start);
+//   - no position and not FirstStartPending (not created by a version that
+//     records starts): it may have run under an older version, so it is
+//     refused with CodeConnectorLifecycleProvenanceUnknown unless the
+//     operator confirmed its first start
+//     (connectors.lifecycle.confirm-first-start);
 //   - otherwise it is new and gets "created".
 func (s *Source) activateConfig(ctx context.Context) error {
 	// Invariant 3 (#3813): refused while the connector is being deleted (a
@@ -1424,9 +1425,8 @@ func (s *Source) activateConfig(ctx context.Context) error {
 	return err
 }
 
-// checkProvenance refuses the start of a source with no LastActiveConfig and
-// no stored position that was created before Conduit began recording starts,
-// unless the operator confirmed that it never started (#3816). It is called
+// checkProvenance refuses the start of a source with no LastActiveConfig, no
+// stored position and no FirstStartPending, unless the operator confirmed that it never started (#3816). It is called
 // only when "created" would otherwise be delivered.
 func (s *Source) checkProvenance(ctx context.Context) error {
 	t := s.Instance.lifecycleTracking
@@ -1440,11 +1440,11 @@ func (s *Source) checkProvenance(ctx context.Context) error {
 	// confirmation for this connector lets it through.
 	// guard: connector-source-provenance-unknown-refuses tests=^TestSource_Open_PreTrackingWithoutPositionOrStart_Refuses$
 	if !t.confirmed[s.Instance.ID] {
-		return provenanceError(s.Instance, t.since)
+		return provenanceError(s.Instance)
 	}
 	s.Instance.logger.Warn(ctx).
-		Msgf("source connector was created before Conduit began recording connector starts and has no stored "+
-			"position; %s confirms it has never started, so it gets the \"created\" lifecycle event",
+		Msgf("source connector has no stored position and no recorded start, and was not created by a Conduit "+
+			"version that records starts; %s confirms it has never started, so it gets the \"created\" lifecycle event",
 			ConfirmFirstStartConfigPath)
 	return nil
 }
