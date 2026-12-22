@@ -46,6 +46,13 @@ dropped and created again under the same name, at start or while the source stre
 - **The slot holds WAL.** While a source stops at a change, the replication slot does not advance. Postgres keeps
   all WAL from the slot's `restart_lsn` on, and the source database's disk use grows until an operator acts. This
   holds for every source code above, and it is the consequence to alert on.
+- **Rolling back is not a fix.** Going back to v0.23.0, or to a build with Postgres connector v0.28.4, brings back
+  [`#557`](https://github.com/ConduitIO/conduit-connector-postgres/issues/557) (a second source on a slot takes it
+  over, and deleting a source can drop another source's slot) and
+  [`#511`](https://github.com/ConduitIO/conduit-connector-postgres/issues/511) (a table in `tables` that the
+  publication does not publish reads nothing, with no error). A source refused with `start_position_lost` after its
+  slot was really lost is started by the older connector on a new slot at the current WAL, and the changes in between
+  are skipped with no error. Follow the entry for the code below instead.
 
 ### Watching slot WAL retention
 
