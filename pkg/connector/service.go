@@ -331,12 +331,19 @@ func (s *Service) Create(
 // Instance.Close marks the instance for that case, so the connector refuses
 // to start from a position the plugin may no longer back (#3137), and the
 // delete can be retried.
-func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher PluginDispenserFetcher) error {
+func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher PluginDispenserFetcher) (err error) {
 	// make sure instance exists
 	instance, err := s.Get(ctx, id)
 	if err != nil {
 		return err
 	}
+	// Close marks the instance as deleting; a delete that fails leaves the
+	// connector in place, so it must be startable again.
+	defer func() {
+		if err != nil {
+			instance.clearDeleting()
+		}
+	}()
 
 	// Refuse before anything is removed if the plugin's deletion hook could not
 	// run, unless the caller forces it.
@@ -431,10 +438,13 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	// guard: connector-restore-no-overwrite tests=^TestService_Restore_RefusesToReplace$
 	if found {
 		if current == instance {
+			instance.clearDeleting()
 			return nil
 		}
 		return cerrors.Errorf("can't restore connector %v: a different instance with that ID exists", instance.ID)
 	}
+	// The delete was rolled back: the connector is live again.
+	instance.clearDeleting()
 	measure.ConnectorsGauge.WithValues(strings.ToLower(instance.Type.String())).Inc()
 
 	instance.RLock()

@@ -214,11 +214,24 @@ func (i *Instance) writeActiveConfig(prev, set Config) error {
 	return err
 }
 
-// checkActiveConfigWrite returns a CodeConnectorStatePersistFailed error while
-// an earlier Open's LastActiveConfig write is still in flight (it outlived
-// that Open's bound), and nil otherwise. Callers hold the instance's write
-// lock, which is what orders it with persistActiveConfig setting the field.
+// checkActiveConfigWrite returns an error if a LastActiveConfig write must not
+// start or the instance must not be deleted now: CodeConnectorDeleting once
+// Close has marked the instance as deleting, and
+// CodeConnectorStatePersistFailed while an earlier Open's write is still in
+// flight (it outlived that Open's bound). It returns nil otherwise. Callers
+// hold the instance's write lock, which orders it with persistActiveConfig
+// setting activeConfigWrite and with Close setting deleting.
 func (i *Instance) checkActiveConfigWrite() error {
+	// Invariant 3 (#3813): a write that starts after Close passed its check
+	// would commit LastActiveConfig, with the settings in it, after the
+	// delete removed the record, and bring the record back.
+	// guard: connector-active-config-refused-while-deleting tests=^TestInstance_Close_ThenOpen_RefusedAndNothingStored$
+	if i.deleting {
+		ce := conduiterr.New(CodeConnectorDeleting, fmt.Sprintf(
+			"connector %q is being deleted; refusing to start it", i.ID))
+		ce.Suggestion = "wait for the delete to finish; if it failed, the connector can be started again"
+		return ce
+	}
 	if i.activeConfigWrite == nil {
 		return nil
 	}
@@ -233,6 +246,14 @@ func (i *Instance) checkActiveConfigWrite() error {
 			"refusing to start or delete it until that write ends", i.ID))
 	ce.Suggestion = statePersistSuggestion
 	return ce
+}
+
+// clearDeleting undoes Close's deleting mark, for a delete that failed or was
+// rolled back.
+func (i *Instance) clearDeleting() {
+	i.Lock()
+	i.deleting = false
+	i.Unlock()
 }
 
 // configEqual reports whether a and b have the same name and settings.

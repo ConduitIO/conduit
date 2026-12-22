@@ -13,6 +13,7 @@ classic-reconfigure-refused-after-abandoned-teardown
 classic-startcheck-before-build
 classic-stop-releases-ack-waiters
 classic-teardown-abandoned-marked
+connector-active-config-refused-while-deleting
 connector-active-config-restored-on-failure
 connector-active-config-wait-bounded
 connector-close-refuses-pending-active-config

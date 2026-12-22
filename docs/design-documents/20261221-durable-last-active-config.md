@@ -160,6 +160,7 @@ Rejected.
 | a start or delete while the write is still in flight | refused at once with `connector.state_persist_failed`; works again once the write ends | the error; `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
 | the write lands after the bound | memory already holds that value: the next start delivers no event and opens the plugin; a delete delivers "deleted" (the plugin got "created", so its cleanup runs) | `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
 | the write fails after the bound | the write puts the previous value back; the next start delivers the event again before the plugin opens | `TestSource_Open_LateWriteFailurePutsMemoryBack` |
+| a start between the delete's check (`Instance.Close`) and the record's removal | refused with `connector.deleting`: Close marks the instance as deleting in the same critical section that checks for an in-flight write, so no write can start after the check and bring the record (and its settings) back. A failed delete clears the mark; a rolled-back delete (`Service.Restore`) clears it | the error; `TestInstance_Close_ThenOpen_RefusedAndNothingStored`, `TestService_Delete_FailedOrRolledBackLeavesConnectorStartable` |
 | the store never recovers | the connector stays refused (start and delete) until Conduit restarts; it never opens without a durable record | the refusals |
 | a connector update through the API while the write is in flight | the late write stores the instance as it is when the persister takes its snapshot; an update written in between can be overwritten by that snapshot. This is the same exposure every asynchronous persister write already has (Ack, and the lifecycle write on `main`) and is not changed here | none |
 | other connectors queued in the same batch | flushed earlier than their timer | nothing; earlier durability only |
@@ -204,7 +205,7 @@ No new metric: a backfill happens once per connector, and a failure already stop
   `connector-source-lifecycle-unknown-state-fails-closed`, `connector-active-config-restored-on-failure`,
   `connector-active-config-wait-bounded`, `connector-source-open-refuses-unknown-state`,
   `connector-source-refuses-pending-active-config`, `connector-destination-refuses-pending-active-config`,
-  `connector-close-refuses-pending-active-config`.
+  `connector-close-refuses-pending-active-config`, `connector-active-config-refused-while-deleting`.
 
 ## Open questions
 

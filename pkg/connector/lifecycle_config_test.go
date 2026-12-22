@@ -671,3 +671,63 @@ func TestSource_Open_ActiveConfigWaitCanceled(t *testing.T) {
 	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
 	is.True(cerrors.Is(err, context.DeadlineExceeded))
 }
+
+// TestInstance_Close_ThenOpen_RefusedAndNothingStored covers the window
+// between Instance.Close and Service.Delete removing the record: a start in
+// that window must not write the connector's LastActiveConfig (with its
+// settings) back to the store. Without the deleting mark the start delivers
+// "created", opens the plugin and stores the record.
+func TestInstance_Close_ThenOpen_RefusedAndNothingStored(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+	ctrl := gomock.NewController(t)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil).AnyTimes()
+	stream := &builtin.InMemorySourceRunStream{}
+	srcMock.EXPECT().NewStream().Return(stream).AnyTimes()
+	srcMock.EXPECT().Run(gomock.Any(), stream).DoAndReturn(func(ctx context.Context, _ pconnector.SourceRunStream) error {
+		stream.Init(ctx)
+		return nil
+	}).AnyTimes()
+	srcMock.EXPECT().Stop(gomock.Any(), gomock.Any()).Return(pconnector.SourceStopResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).AnyTimes()
+
+	// The delete passed its check; the record is not removed yet.
+	is.NoErr(src.Instance.Close(ctx, fakePluginFetcher{}))
+
+	err := src.Open(ctx)
+	if err == nil {
+		_ = src.Teardown(ctx)
+	}
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorDeleting.String())
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), Config{})
+}
+
+// TestService_Delete_FailedOrRolledBackLeavesConnectorStartable: the deleting
+// mark must not outlive a delete that failed (the connector stays) or one that
+// was rolled back (Restore), or the connector could never start again.
+func TestService_Delete_FailedOrRolledBackLeavesConnectorStartable(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	svc := NewService(log.Nop(), &inmemory.DB{}, nil)
+	conn := startedDeleteTestConnector(t, ctx, svc, TypeSource)
+	deleting := func() bool {
+		conn.Lock()
+		defer conn.Unlock()
+		return conn.deleting
+	}
+
+	err := svc.Delete(ctx, conn.ID, fakePluginFetcher{conn.Plugin: hookDispenser(ctrl, TypeSource, true, cerrors.New("hook failed"))})
+	is.True(err != nil)
+	is.True(!deleting())
+
+	is.NoErr(svc.Delete(ctx, conn.ID, fakePluginFetcher{conn.Plugin: hookDispenser(ctrl, TypeSource, true, nil)}))
+	is.True(deleting())
+	is.NoErr(svc.Restore(ctx, conn))
+	is.True(!deleting())
+}

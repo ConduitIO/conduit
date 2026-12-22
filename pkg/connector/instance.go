@@ -117,6 +117,14 @@ type Instance struct {
 	// started. Read and written with the instance's write lock held. See
 	// checkActiveConfigWrite.
 	activeConfigWrite chan struct{}
+	// deleting is set by Close, in the same critical section that checks
+	// activeConfigWrite, and stays set while Service.Delete removes the
+	// record. A start that would write LastActiveConfig refuses while it is
+	// set (checkActiveConfigWrite), so no write can put the record back after
+	// the delete passed its check. Service.Delete clears it when the delete
+	// fails and the connector stays; Service.Restore clears it when a delete
+	// is rolled back. Read and written with the instance's write lock held.
+	deleting bool
 
 	sync.RWMutex
 }
@@ -280,8 +288,13 @@ func (i *Instance) Close(ctx context.Context, dispenserFetcher PluginDispenserFe
 	// Invariant 3 (#3813): a LastActiveConfig write that outlived its Open
 	// would put the record back after the delete removed it. Refused even
 	// with force: force skips the plugin's hook, not the store's consistency.
+	// The check and the deleting mark are one critical section, so no start
+	// can begin a write between them (see checkActiveConfigWrite).
 	i.Lock()
 	pendingErr := i.checkActiveConfigWrite()
+	if pendingErr == nil {
+		i.deleting = true
+	}
 	i.Unlock()
 	// guard: connector-close-refuses-pending-active-config tests=^TestInstance_Close_RefusedWhileActiveConfigWritePending$
 	if pendingErr != nil {

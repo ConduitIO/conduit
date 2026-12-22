@@ -1351,9 +1351,10 @@ func (s *Source) run(ctx context.Context) error {
 // settings map gets no lifecycle event at all (triggerLifecycleEvent sees two
 // nil configs), so it is neither backfilled nor written here.
 func (s *Source) activateConfig(ctx context.Context) error {
-	// Invariant 3 (#3813): while an earlier start's write is in flight,
-	// memory already holds the new LastActiveConfig; deciding from it would
-	// deliver no event and open the plugin without a durable record.
+	// Invariant 3 (#3813): refused while the connector is being deleted (a
+	// write would bring its record back), and while an earlier start's write
+	// is in flight (memory already holds the new LastActiveConfig; deciding
+	// from it would deliver no event and open the plugin with nothing durable).
 	// guard: connector-source-refuses-pending-active-config tests=^TestSource_Open_RefusedWhileActiveConfigWritePending$
 	if err := s.Instance.checkActiveConfigWrite(); err != nil {
 		return err
