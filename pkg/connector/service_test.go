@@ -63,6 +63,10 @@ func TestService_Init_Success(t *testing.T) {
 
 	got := service.List(ctx)
 	is.Equal(len(got), 1)
+	for _, inst := range got {
+		is.True(inst.lifecycleTracking != nil) // attached by Init (#3816)
+		inst.lifecycleTracking = nil           // the first service was never initialized
+	}
 	is.Equal(want, got)
 }
 

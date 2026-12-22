@@ -33,6 +33,8 @@ connector-forget-no-store-write-in-txn
 connector-instance-prepareset-lock
 connector-instance-snapshot-lock
 connector-instance-write-lock
+connector-lifecycle-tracking-rebase-on-untracked-writer
+connector-lifecycle-tracking-unreadable-rebases
 connector-map-lock-delete
 connector-map-lock-list
 connector-map-lock-read
@@ -49,11 +51,13 @@ connector-restore-config-no-store-write-in-txn
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-restore-processor-ids-no-store-write-in-txn
+connector-service-attaches-lifecycle-tracking
 connector-source-delete-hook-marks-instance
 connector-source-lifecycle-backfill-skips-created
 connector-source-lifecycle-config-durable-before-open
 connector-source-lifecycle-unknown-state-fails-closed
 connector-source-open-refuses-unknown-state
+connector-source-provenance-unknown-refuses
 connector-source-refuses-pending-active-config
 connector-update-rollback-restore-config
 cutover-adopt-exact

@@ -259,6 +259,22 @@ type Config struct {
 			} `mapstructure:"env"`
 		}
 
+		// Lifecycle holds the operator's answers to lifecycle questions
+		// Conduit cannot answer from its store (#3816).
+		Lifecycle struct {
+			// ConfirmFirstStart lists source connector IDs the operator
+			// confirms have never started. Such a source was created before
+			// this Conduit began recording connector starts and has no stored
+			// position, so Conduit cannot tell it from one an older version
+			// started; without the confirmation it refuses to start with
+			// connector.lifecycle_provenance_unknown rather than send the
+			// "created" lifecycle event, which connectors treat as their
+			// first start. An ID has no effect on any other connector. Remove
+			// it once the pipeline runs. See
+			// docs/operations/connector-lifecycle-provenance-unknown.md.
+			ConfirmFirstStart []string `long:"connectors.lifecycle.confirm-first-start" mapstructure:"confirm-first-start" usage:"source connector IDs you confirm have NEVER started (repeatable): each gets the \"created\" lifecycle event on its next start although Conduit cannot prove it never ran; a wrong entry can skip records, remove it once the pipeline runs"`
+		} `mapstructure:"lifecycle"`
+
 		// AmbientCredentials is the operator's policy for built-in connectors
 		// that can fall back to the host's ambient cloud identity (for AWS, the
 		// default credential chain). Tier-1 security control.

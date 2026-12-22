@@ -390,12 +390,13 @@ func TestInstance_PersistActiveConfig_ConcurrentWriter(t *testing.T) {
 	<-writerDone
 }
 
-// TestSource_Open_NoSettingsWithPosition_WritesNothing: a source whose Config
-// has no settings map never gets a lifecycle event, so Open has no event to
-// replace with a backfill and writes nothing. Writing here would commit the
-// in-memory state at every start, including a position whose own write failed
-// in an earlier run of this process.
-func TestSource_Open_NoSettingsWithPosition_WritesNothing(t *testing.T) {
+// TestSource_Open_NoSettingsWithPosition_RecordsStartOnce: a source whose
+// Config has no settings map gets no lifecycle event, but its start is still
+// recorded (#3816), as an empty settings map, at the stored position. Later
+// starts write nothing: a write at every start would commit the in-memory
+// state, including a position whose own write failed in an earlier run of
+// this process (#3814).
+func TestSource_Open_NoSettingsWithPosition_RecordsStartOnce(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
@@ -404,23 +405,41 @@ func TestSource_Open_NoSettingsWithPosition_WritesNothing(t *testing.T) {
 	src.Instance.Config.Settings = nil
 	src.Instance.State = SourceState{Position: opencdc.Position("p1")}
 
-	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).Times(2)
 	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p1")}).DoAndReturn(
 		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
-			_, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
-			is.True(cerrors.Is(err, database.ErrKeyNotExist)) // nothing written by Open
+			stored, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+			is.NoErr(err)
+			is.True(stored.LastActiveConfig.Settings != nil) // the start is recorded
+			is.Equal(len(stored.LastActiveConfig.Settings), 0)
+			// Config is stored with the same empty map, so an older Conduit
+			// compares the two as equal and sends no event (with a nil
+			// Config it would send "deleted").
+			is.True(stored.Config.Settings != nil)
+			is.Equal(stored.State, SourceState{Position: opencdc.Position("p1")})
 			return pconnector.SourceOpenResponse{}, nil
 		})
 	expectSourceRun(srcMock)
-	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).Times(2)
 
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+
+	// A position that reached memory but not the store (its write failed)
+	// must not be committed by the next start.
+	src.Instance.State = SourceState{Position: opencdc.Position("p2-unstored")}
+	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p2-unstored")}).DoAndReturn(
+		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+			stored, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+			is.NoErr(err)
+			is.Equal(stored.State, SourceState{Position: opencdc.Position("p1")}) // nothing written by Open
+			return pconnector.SourceOpenResponse{}, nil
+		})
+	expectSourceRun(srcMock)
 	is.NoErr(src.Open(ctx))
 	is.NoErr(src.Teardown(ctx))
 }
 
-// TestSource_Open_NilSettingsUnknownStateType_Refuses: the stored state is
-// checked even for a source whose Config has no settings map (which gets no
-// lifecycle event and no backfill). Open refuses with a coded error before
 // the plugin opens.
 func TestSource_Open_NilSettingsUnknownStateType_Refuses(t *testing.T) {
 	is := is.New(t)

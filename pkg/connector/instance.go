@@ -109,6 +109,12 @@ type Instance struct {
 	// A process restart therefore loads the instance without it.
 	deleteHookRan bool
 
+	// lifecycleTracking says when Conduit began recording connector starts,
+	// and which connectors an operator confirmed have never started. Set by
+	// the Service (Init, Create); nil for an instance built
+	// elsewhere. See lifecycle_provenance.go (#3816).
+	lifecycleTracking *lifecycleTracking
+
 	// activeConfigPersistTimeout overrides DefaultActiveConfigPersistTimeout
 	// for tests; 0 means the default. See persistActiveConfig.
 	activeConfigPersistTimeout time.Duration

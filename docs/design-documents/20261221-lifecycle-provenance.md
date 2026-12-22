@@ -1,0 +1,260 @@
+# Recording every source start, and refusing sources whose start history is unknown
+
+Issue: [#3816](https://github.com/ConduitIO/conduit/issues/3816). Risk tier 1 (data path: what a source plugin is
+told before it decides where to start reading). Follows
+[`20261221-durable-last-active-config.md`](20261221-durable-last-active-config.md) (#3813, #3814).
+
+Decision for the existing connectors: DeVaris, 2026-12-21, "Fail closed".
+
+## Problem
+
+A source gets the "created" lifecycle event when it has no `LastActiveConfig`. Since #3814 a source that also has
+a stored position is treated as existing (its `LastActiveConfig` is backfilled, no event). A source with neither
+still gets "created", even when it ran before. Connectors read "created" as "first start ever":
+
+- Kinesis v0.3.0 with `startFromLatest: true` starts at the tip of the stream: every record written since the
+  pipeline really started and never acked is skipped, without bound. Its own guard (`kinesis.start_position_lost`)
+  does not fire, because the start looks like a first start. With `startFromLatest: false` it re-reads what is still
+  in the stream and silently loses what expired.
+- Vitess v0.2.1 asks the same question (`vitess.source.start_position_lost`): with `snapshot: false` it starts from
+  the present.
+
+A source that ran but has neither a position nor a `LastActiveConfig` exists in two ways:
+
+1. A Conduit version without lifecycle events created and ran it, and no record was acked.
+2. Its plugin answered the lifecycle call with `Unimplemented`. Conduit then wrote no `LastActiveConfig`
+   (`triggerLifecycleEvent` returned "not triggered"), and no record was acked. A later plugin that implements the
+   events gets "created".
+
+Neither connector can detect it: its only state is the position, and the position is empty. The engine is the only
+place that knows whether it started the connector, and it did not write that down.
+
+The issue says the Postgres source creates its replication slot in `LifecycleOnCreated`. It does not:
+`ConduitIO/conduit-connector-postgres` at `b57b2cc` (v0.28.4, checked 2026-12-21, `source.go`) implements only
+`LifecycleOnDeleted`, and the slot is created in `Open` (`source/logrepl/internal/subscription.go`). Postgres is
+still affected by this change in one way: as a connector built on the SDK, whose default `LifecycleOnCreated`
+returns nil, a pre-tracking Postgres source with no position and no recorded start is refused like any other.
+
+## Constraints
+
+- Invariants 3 and 7, and the October 2026 rules: a gap that can drop records is fixed or fails closed with a coded
+  error. "Document and defer" is not available.
+- A new pipeline's first start must still get "created", and once: connectors set up on it.
+- Stored format changes must be readable by N+1 and must survive a downgrade (N reads what N+1 wrote).
+- No connector protocol change (that needs the versioning discussion).
+- No steady-state cost: at most one extra write per connector, at its first start.
+
+## Decision
+
+### Part 1: every start is recorded, whatever the plugin answers
+
+`Source.activateConfig` and `Destination.Open` make `LastActiveConfig` durable before the plugin opens whenever it
+differs from the config, not only when an event was delivered:
+
+| Before the start | Plugin answer | `LastActiveConfig` after |
+| --- | --- | --- |
+| none, settings present | "created" handled | config (as before) |
+| none, settings present | `Unimplemented` | config (**new**; was none) |
+| differs from config | "updated" handled | config (as before) |
+| differs from config | `Unimplemented` | config (**new**; was the old one) |
+| none, no settings map | no event | config, with the config's settings set to an empty map as well (**new**; was none) |
+| equal to config | no event | unchanged, no write |
+
+A nil `LastActiveConfig.Settings` therefore means "never started" for any connector this version has looked after
+since it was created. A connector with no settings is recorded with an empty map, because nil is the "never
+started" value, and its config's settings become the same empty map in the same write (`persistActiveConfig`): an
+older Conduit that read an empty `LastActiveConfig` next to a nil config would send "deleted" at the next start
+(its `triggerLifecycleEvent` reads a nil new config as a delete), which can make a plugin drop what its position
+depends on. A failed write puts both back. Later starts compare equal and get no event; a later config with
+settings gets "updated", not "created". If the API later sets the settings to nil, this version compares them with
+the recorded empty map as equal (`eventSettings`) instead of sending "deleted" at a start, which `main` did for any
+connector whose settings were removed. The write uses the same synchronous, bounded path as #3814 and is done once
+per connector.
+
+### Part 2: sources whose start history is unknown fail closed
+
+**The marker.** The first boot of this version writes `connector:lifecycle-tracking:v1`, a small JSON record whose
+`Since` is the time it began recording starts (`loadLifecycleTracking`, called by `connector.Service.Init` before
+any connector can start). `Since` is the later of the clock and the newest `CreatedAt` of an existing connector, so a
+connector created while the clock ran ahead is still before it. Later boots read it and never move it, except for
+the two rebases below. A store error reading or writing it fails `Init`.
+
+**The rule.** At source start, a source with settings, no `LastActiveConfig`, no stored position, and a `CreatedAt`
+not after `Since` is refused with `connector.lifecycle_provenance_unknown` (`FailedPrecondition`, fatal, so the
+pipeline degrades instead of being restarted by the error recovery). "Created" is not sent, the plugin is not
+opened, and nothing is written. The message names the connector, its plugin and pipeline, both times, and the two
+remedies; `ConfigPath` is `connectors.lifecycle.confirm-first-start`.
+
+Unchanged: a source with a stored position is backfilled (#3814); a source with no settings gets no event and is
+not refused (there is no "created" to withhold); state of an unknown type is refused with
+`connector.lifecycle_state_unknown`; destinations (see open questions).
+
+**Remedy 1: recreate.** Deleting the connector and creating it again gives it a new `CreatedAt`, after `Since`, so
+its first start is a genuine first start and gets "created". This is what an operator does when the source system
+should be read as new (for Postgres: the old slot is gone or should be).
+
+**Remedy 2: confirm.** `connectors.lifecycle.confirm-first-start` (flag `--connectors.lifecycle.confirm-first-start`,
+repeatable; `CONDUIT_CONNECTORS_LIFECYCLE_CONFIRM_FIRST_START`; `conduit.yaml`) lists connector IDs the operator
+confirms have never started. Such a source gets "created" on its next start, with a warning in the log; the start is
+recorded, so the entry is inert afterwards and should be removed. `Init` logs a warning for every entry: one that
+applies, one that names no connector, and one that has no effect. It is modeled on `logrepl.allowWALGap`: an
+explicit, loudly named, per-target opt-in to the unsafe path, off by default.
+
+Why Conduit configuration and not an API call or a connector setting:
+
+- A connector setting is passed to the plugin, which rejects keys it does not know, and settings in the `conduit.`
+  namespace are refused by design (`connector.reserved_setting`). Changing settings also changes what "updated"
+  compares.
+- An API call or CLI verb needs a protobuf change (API surface, generated gateway, OpenAPI) and a running server. It
+  does not work for pipelines provisioned from files, whose connectors the API does not modify.
+- The configuration works for both kinds of pipeline, works with the server down, is visible in
+  `conduit config --json` (the `--json` surface), and is applied at a restart, which is when the operator acts on a
+  degraded pipeline anyway. The refusal itself is in `conduit pipelines describe --json` (`state.error` starts with
+  the code).
+
+**Downgrade, then upgrade again.** A version without tracking that runs on the store after the marker was written
+can start a connector created after `Since` without recording it; on the next upgrade that connector has a
+`CreatedAt` after `Since` and would get "created". The connector record does not show it (that version writes
+nothing for a start with no ack), but the pipeline record does: that version rewrites the pipeline record when it
+creates a pipeline, adds a connector to it, or starts or stops it, and its encoder drops fields it does not know.
+This version writes `ConnectorStartsTracked: true` in every pipeline record (`pkg/pipeline`, `encodableInstance`).
+`Init` checks every source created after `Since` that has settings, no `LastActiveConfig` and no position: if its
+pipeline record lacks the stamp (or is missing), a version without tracking wrote it after `Since`, and the marker is
+rebased to now (reason `untracked-writer-detected`). Every such source then counts as pre-tracking and is refused
+until recreated or confirmed. The rebase is durable in the marker, which an older version leaves alone, so a later
+write of the pipeline record by this version (which restores the stamp) cannot undo it.
+
+**An unreadable marker** (not JSON, or no `Since`) is rebased the same way (reason `marker-unreadable`): it can
+only refuse more starts, never send "created" to a source that may have run.
+
+## Alternatives
+
+**A. Mark every existing connector as started at upgrade (issue option a).** One migration writes
+`LastActiveConfig` for every connector. Simple and needs no operator action, but a connector created and never
+started would never get its first "created". A connector that sets up on "created" (a slot, a table, Kinesis's
+`firstRun`, which makes a later start without a position refuse) is then broken or refuses every start with a
+connector-specific error the operator has no remedy for. It swaps a silent data-loss risk for silently skipping a
+setup step. Rejected; DeVaris chose fail closed.
+
+**B. Send the plugin an "unknown provenance" signal (issue option c).** A new lifecycle call or a flag on
+`LifecycleOnCreated` would let each connector decide. It is a `conduit-connector-protocol` change (versioning
+discussion, every SDK), and every connector would have to implement the same fail-closed logic; a plugin built before
+the change would ignore the flag and get today's behavior. The engine owns the start history, so the engine decides.
+Rejected.
+
+**C. Use other stored evidence of a run (issue option b).** The pipeline record keeps only the current status, not a
+history; "stopped" is written both for a pipeline that ran and one that was created and never started, and older
+versions write no per-connector start time. There is no evidence that separates the two cases. Rejected as the
+primary rule; the pipeline record is used only for the narrower downgrade question above, where the stamp is evidence
+this version created.
+
+**D. A separate per-connector "started" field instead of `LastActiveConfig`.** Cleaner meaning, but a new field in
+the connector record is dropped whenever an older version rewrites the record (any ack), and older versions would
+not honor it. `LastActiveConfig` already exists in every version and is preserved by all of them. Rejected.
+
+**E. Refuse at `Init` (block the whole engine) instead of at the source's start.** One unknown connector would stop
+every pipeline. Rejected: the refusal is per source.
+
+## Failure modes
+
+| What happens | Effect | Shows up as | Test |
+| --- | --- | --- | --- |
+| pre-tracking source, no position, no recorded start | refused, no "created", plugin not opened, nothing written; same on every boot | `connector.lifecycle_provenance_unknown`; pipeline degraded | `TestSource_Open_PreTrackingWithoutPositionOrStart_Refuses`, `TestUpgrade_PreTrackingSourceNoAck_RefusedNotCreated` |
+| same, plugin answered `Unimplemented` under an older version | same | same | as above (the store is the same) |
+| new source, plugin answers `Unimplemented`, killed before an ack, plugin upgraded | no "created": the start was recorded | nothing | `TestSource_Open_UnimplementedLifecycle_RecordsStart`, `TestUpgrade_UnimplementedPluginNoAck_NoSecondCreated` |
+| new pipeline's first start | "created" once; not again after a SIGKILL | nothing | `TestSource_Open_PostTracking_DeliversCreated`, `TestUpgrade_PostTrackingNewSource_CreatedOnce` |
+| operator recreates the refused source | "created" once | nothing | `TestService_PreTrackingSource_RecreateGetsCreated`, `TestUpgrade_PreTrackingSource_RecreateRemedy` |
+| operator confirms the refused source | "created" once, warning logged; later starts get nothing, with or without the entry | warning at `Init` and at the start | `TestSource_Open_PreTrackingConfirmed_DeliversCreatedOnce`, `TestUpgrade_PreTrackingSource_ConfirmRemedy` |
+| operator confirms a source that did run | "created" is sent: the operator's assertion is trusted. This is the unsafe path the name warns about | the warning lines | none (by design) |
+| confirmation names another connector | still refused | the `Init` warning for the unused entry | `TestSource_Open_ConfirmationOfAnotherConnector_StillRefuses` |
+| downgrade to a version without tracking, a source created and started there, upgrade again | marker rebased; the source refused | `untracked-writer-detected` warning naming the sources; the code | `TestLifecycleTracking_DowngradeRebases`, `TestUpgrade_DowngradeThenReupgrade_Refused` |
+| downgrade, a source created by this version and never started is started there | its pipeline record lost the stamp when the older version started the pipeline: rebased, refused | same | `TestLifecycleTracking_DowngradeRebases` (same check) |
+| this version crashes between writing a connector and its pipeline record | the next boot sees a candidate with an unstamped or missing pipeline record and rebases: sources with nothing recorded become refused until remedied | the warning | fail-closed direction; no test of the crash itself |
+| marker unreadable | rebased to now | error log, `marker-unreadable` | `TestLifecycleTracking_UnreadableMarkerRebases` |
+| store error reading or writing the marker | `Init` fails, Conduit does not start | the start error | `TestLifecycleTracking_MarkerReadErrorFailsInit` |
+| the clock was ahead when an older version created a connector | `Since` is moved to that `CreatedAt`, so the connector is pre-tracking | nothing | `TestLifecycleTracking_SinceCoversFutureCreatedAt` |
+| the clock is behind `Since` when a new connector is created | the new connector looks pre-tracking and its first start is refused (fail closed) | the code; remedy: confirm, or recreate once the clock passed `Since` | none |
+| the record write at a first start fails | as #3814: Open fails, plugin unopened, memory put back, retried | `connector.state_persist_failed` | #3814 tests |
+| a source with no settings, started once, later given settings | "updated" with an empty before-config, never "created" | nothing | `TestSource_NoSettingsThenSettings_GetsUpdatedNotCreated` |
+| a source with no settings | its first start now writes the record once (config and record with an empty settings map); later starts write nothing, so an in-memory position whose write failed is never committed by a start (#3814) | nothing | `TestSource_Open_NoSettingsWithPosition_RecordsStartOnce` |
+| that first write fails | Open fails, memory goes back to nil settings and no record | `connector.state_persist_failed` | `TestSource_Open_NoSettings_WriteFails_PutsMemoryBack` |
+| every connector's first start now needs a working store, including those with no settings (those with settings needed it since #3814) | a store that is down at a first start fails the start instead of the first ack | `connector.state_persist_failed`; the pipeline recovers when the store is back | `TestServiceLifecycle_PersistFailure_TransientRecovers` covers the ack-time failure with connectors that started before |
+| a started source's settings are removed by an update | "updated" with an empty after-config at the next start; `main` sent "deleted" here, at a start, which tells the plugin to release what its position depends on | nothing | `TestSource_Open_SettingsRemoved_NoDeletedAtStart` (fails on `main` with an unexpected `LifecycleOnDeleted`) |
+| a connector with no settings, after its first start | the API and `conduit connectors describe --json` show `settings: {}` where they showed none | nothing | `TestSource_Open_NoSettingsWithPosition_RecordsStartOnce` |
+| an instance built outside `connector.Service` | no tracking attached: treated as post-tracking | n/a: every production instance comes from `Service.Init` or `Create` | `TestService_AttachesLifecycleTracking` |
+
+## Upgrade and rollback
+
+**Upgrade.** The first boot writes the marker. Sources created before it that have a position are backfilled as
+in #3814. Sources created before it with settings, no position and no recorded start refuse to start until recreated
+or confirmed. This is a behavior change for:
+
+- pipelines created and never started under an older version;
+- sources that ran under an older version, or with a plugin that answered `Unimplemented`, and never had a record
+  acked.
+
+Sources whose plugin is built on the connector SDK and that ran under any Conduit version with lifecycle events have a
+recorded start already (the SDK's default `LifecycleOnCreated` returns nil, so the start was recorded) and are not
+affected.
+
+**Store format.** Additive only. The connector record is unchanged (`LastActiveConfig` with an empty settings map is
+a value every version already reads). The marker is a new key outside the connector prefix; a version that does not
+know it opens the store and leaves the key alone (`TestStoreCompat_UnknownKeyPrefixesIgnoredAndPreserved`). The
+pipeline record gains `ConnectorStartsTracked`, which older versions ignore when reading (the decoders do not reject
+unknown fields; `TestGolden_PipelineInstance_RoundTrip` checks this version still reads a record without it).
+
+**Rollback.** An older version reads every record this version wrote. Recorded starts stay recorded (older versions
+keep `LastActiveConfig`). A connector with no settings was stored with an empty map in both its config and its
+`LastActiveConfig`, which older versions compare as equal, so they send no event (TestSource_Open_NoSettingsWithPosition_RecordsStartOnce
+checks both are stored). The older version keeps the gaps this change closes while it runs.
+
+**Re-upgrade.** The marker is still there. If the older version created or started anything, the pipeline stamp is
+gone and the marker is rebased (above). If it did nothing, nothing changes.
+
+## Observability
+
+- The refusal: `connector.lifecycle_provenance_unknown` in the Open error, in the pipeline's status error
+  (`conduit pipelines describe --json`, `state.error` starts with the code) and in the `node stopped` log line.
+- `Init` logs: one info line when the marker is first written, one warning naming the sources when it is rebased,
+  an error when it was unreadable, and one warning per confirmation entry saying what it does.
+- The confirmed start: one warning naming the setting.
+- No new metric: the refusal degrades the pipeline, which `conduit_pipeline_status` already reports, and the
+  remedy is an operator action.
+
+## Tests
+
+- `pkg/connector/lifecycle_provenance_test.go`: the decision (pre- and post-tracking, confirmed, confirmation of
+  another connector, position backfill, no settings), `Unimplemented` "created" and "updated" recorded for sources
+  and destinations, the marker (first boot, stable across boots, clock ahead, unreadable, store error), the
+  downgrade rebase and its counter-case, the pipeline stamp read through `pipeline.Store`, the Service attaching the
+  tracking, and the recreate remedy through the Service.
+- `tests/chaos/provenance_sigkill_test.go`: one kill-and-upgrade case per scenario, over a real badger store, with
+  child processes that go through `connector.Service` and a plugin that records each "created" with an fsync. Run
+  against `main` (with the confirmation option stubbed out), five of the six fail with "created" delivered; the
+  post-tracking case passes on both.
+- Guards (`// guard:`), each killed by `tools/guardmut`: `connector-source-provenance-unknown-refuses`,
+  `connector-service-attaches-lifecycle-tracking`, `connector-lifecycle-tracking-rebase-on-untracked-writer`,
+  `connector-lifecycle-tracking-unreadable-rebases`, and the existing
+  `connector-source-lifecycle-config-durable-before-open` and
+  `connector-destination-lifecycle-config-durable-before-open`, whose tests now include the `Unimplemented` cases.
+
+`tests/upgrade/resume` builds a real older binary, but it drives standalone plugins and has no plugin that answers
+`Unimplemented` or records lifecycle calls, and #3815's binary-level harness is not built yet. The chaos cases
+reproduce what an older binary leaves in the store for these scenarios (it writes nothing else for a start with no
+ack), which is the input this version's decision reads.
+
+## Open questions
+
+1. Destinations are not refused. Conduit stores no progress for a destination, and no known destination treats
+   "created" as destructive (#3814, open question 1). Part 1 applies to destinations, so from this version on a
+   destination's start is recorded whatever its plugin answers. Refusing pre-tracking destinations would degrade
+   every pipeline whose destination plugin never implemented the events, with no known connector at risk.
+2. The confirmation is a restart-time setting. An API or CLI verb (with `--json`) can be added later on the same
+   decision function if operators need it without a restart.
+
+## Related
+
+- `docs/design-documents/20261221-durable-last-active-config.md` (#3813, #3814).
+- `docs/design-documents/20230228-connector-lifecycle-methods.md`.
+- `docs/operations/connector-lifecycle-provenance-unknown.md` (runbook).
+- `conduitio-labs/conduit-connector-kinesis#659` (where the gap was found, "Decision for DeVaris (D)").

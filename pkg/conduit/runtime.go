@@ -699,7 +699,8 @@ func createServices(r *Runtime) error {
 		connector.WithSettingsResolver(settingsResolver),
 		// The same value the lifecycle services' recovery tracker uses (see
 		// errRecoveryCfg below), so a connector sees what the engine enforces.
-		connector.WithRecoveryBound(r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries))
+		connector.WithRecoveryBound(r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries),
+		connector.WithFirstStartConfirmations(r.Config.Connectors.Lifecycle.ConfirmFirstStart))
 
 	// Engine-level host-egress ceiling (processors.egress.*). Its default is
 	// deny-all, so on a stock instance this passes a closed ceiling and every

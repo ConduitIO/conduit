@@ -137,8 +137,9 @@ func (*Store) encode(instance *Instance) ([]byte, error) {
 	// caller writes the bytes.
 	snap := instance.Snapshot()
 	encInst := encodableInstance{
-		Instance: snap,
-		Status:   snap.GetStatus(),
+		Instance:               snap,
+		Status:                 snap.GetStatus(),
+		ConnectorStartsTracked: true,
 	}
 	err := enc.Encode(encInst)
 	if err != nil {

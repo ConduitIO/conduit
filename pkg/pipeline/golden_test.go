@@ -46,6 +46,10 @@ func assertJSONSemanticallyEqual(t *testing.T, is *is.I, golden, got []byte) {
 	var goldenMap, gotMap map[string]any
 	is.NoErr(json.Unmarshal(golden, &goldenMap))
 	is.NoErr(json.Unmarshal(got, &gotMap))
+	// The one field this version adds on every write (#3816). The golden blob
+	// predates it, and decoding ignores it, so it is checked and set aside.
+	is.Equal(gotMap["ConnectorStartsTracked"], true)
+	delete(gotMap, "ConnectorStartsTracked")
 
 	if !reflect.DeepEqual(goldenMap, gotMap) {
 		t.Fatalf(
