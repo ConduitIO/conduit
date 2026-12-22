@@ -20,7 +20,7 @@ part of the test.
 | `pa` | old | resumes on v0.28.5 from a v0.28.4 position with no setting; rollback and forward again; its delete drops its slot |
 | `pu` | old, no record acked | refused with `postgres.source.slot_owned_elsewhere` on v0.28.5 (its slot has no owner mark); runs after one start with `logrepl.allowSlotTakeover: true`, and after the setting is removed |
 | `pn` | new | gets "created": snapshot and CDC flow, no `start_position_lost`; survives a SIGTERM restart; its delete drops its slot |
-| `pd` | new, on `pn`'s slot | refused with `postgres.source.slot_owned_elsewhere`; deleting it keeps `pn`'s slot (`postgres.cleanup.slot_kept`) and `pn` keeps delivering |
+| `pd` | new, same settings as `pn` (slot and publication), started while `pn` is stopped | refused with `postgres.source.slot_owned_elsewhere` because the slot's owner mark is `pn`'s, not because the slot is busy; deleting it keeps `pn`'s slot and publication (`postgres.cleanup.slot_kept`, same reason); `pn` then resumes with the rows written meanwhile |
 | `pm` | new, publication made by hand without its table | refused with `postgres.source.publication_mismatch`; after the publication is fixed, refused with `postgres.source.start_position_lost` (Conduit recorded the failed first start, so no second "created"); runs once the pipeline is recreated |
 | `pz` | new, no record acked | restarts after a SIGTERM with no position on the slot its first start created, and delivers |
 

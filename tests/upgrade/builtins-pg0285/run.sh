@@ -126,16 +126,29 @@ exact "phase 2 (new source)" pn 50
 rows tn 51 80
 exact "phase 2 (new source)" pn 80
 check "phase 2: pn running, no error" "[ '$(p status pn)' = STATUS_RUNNING ] && [ -z '$(p error pn)' ]"
-# pd is a second source on pn's slot: refused, and deleting it keeps pn's slot.
-p create pd td pgu_n pgu_d_pub
+# pd is a second source on pn's slot and publication, with the same settings.
+# pn is stopped first, so nothing streams from the slot: the refusal and the
+# kept slot are decided by the owner marks (Conduit connector IDs), not by the
+# slot being busy. Rows written meanwhile must reach pn when it resumes.
+p stop pn
+for _ in $(seq 1 30); do [ "$(pq "SELECT active FROM pg_replication_slots WHERE slot_name = 'pgu_n'")" = f ] && break; sleep 1; done
+check "phase 2: pn stopped, slot pgu_n inactive" "[ '$(pq "SELECT active FROM pg_replication_slots WHERE slot_name = 'pgu_n'")' = f ]"
+rows tn 81 85
+p create pd tn pgu_n pgu_n_pub
 p start pd
 refused "phase 2" pd postgres.source.slot_owned_elsewhere
-rows tn 81 90
-exact "phase 2 (pd refused)" pn 90
+refused "phase 2 (by owner mark)" pd "its last owner mark is another Conduit source's"
+check "phase 2: pd delivered nothing while refused" "[ $(unique pd) = 0 ]"
+rows tn 86 90
 p stop pd
 p delete pd
 check "phase 2: deleting pd kept pn's slot" "slot_exists pgu_n"
-check "phase 2: deleting pd logged postgres.cleanup.slot_kept" "grep -q postgres.cleanup.slot_kept '$LOG'"
+check "phase 2: deleting pd kept the slot by owner mark (postgres.cleanup.slot_kept)" \
+  "grep postgres.cleanup.slot_kept '$LOG' | grep -q \"its last owner mark is another Conduit source's\""
+check "phase 2: deleting pd did not keep the slot for being busy" "! grep -q 'still streams from it' '$LOG'"
+check "phase 2: deleting pd kept pn's publication" "[ '$(pq "SELECT count(*) FROM pg_publication WHERE pubname = 'pgu_n_pub'")' = 1 ]"
+p start pn
+exact "phase 2 (pn resumed after pd)" pn 90
 rows tn 91 95
 exact "phase 2 (pd deleted)" pn 95
 # pm is new, but its first start fails: its publication, created by hand, does
