@@ -1438,6 +1438,14 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 		if cerrors.Is(err, pconnector.ErrUnimplemented) {
 			s.Instance.logger.Trace(ctx).Msg("lifecycle events not implemented on source connector plugin (it's probably an older connector)")
 			err = nil // ignore error to stay backwards compatible
+			// Invariant 3 (#3816): a source that opens on a plugin without
+			// lifecycle events has still started. Record LastActiveConfig
+			// durably before Open so a later plugin upgrade receives "updated"
+			// or nothing, never a second "created", even when no record was
+			// ever acknowledged. Skip delete (newConfig == nil).
+			if newConfig != nil {
+				ok = true
+			}
 		}
 	}()
 

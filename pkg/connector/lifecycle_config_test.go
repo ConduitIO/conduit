@@ -824,3 +824,125 @@ func TestService_Delete_RefusedByOtherDeleteKeepsItsMark(t *testing.T) {
 	defer conn.Unlock()
 	is.True(conn.deleting)
 }
+
+// TestSource_Open_UnimplementedLifecycle_PersistsActiveConfig covers #3816:
+// a source whose plugin returns pconnector.ErrUnimplemented for lifecycle
+// events has still started. LastActiveConfig must be durable before plugin
+// Open even with no stored position, so after a restart onto a plugin that
+// implements lifecycle events it never receives a second "created".
+func TestSource_Open_UnimplementedLifecycle_PersistsActiveConfig(t *testing.T) {
+	t.Run("created unimplemented then restart with upgraded plugin sends no event", func(t *testing.T) {
+		is := is.New(t)
+		ctx := context.Background()
+		ctrl := gomock.NewController(t)
+		db := &inmemory.DB{}
+		src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+
+		srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+		srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+			Return(pconnector.SourceLifecycleOnCreatedResponse{}, pconnector.ErrUnimplemented)
+		srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{}).DoAndReturn(
+			func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+				is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+				return pconnector.SourceOpenResponse{}, nil
+			})
+		expectSourceRun(srcMock)
+		srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+		is.NoErr(src.Open(ctx))
+		is.NoErr(src.Teardown(ctx))
+
+		// Reload with no stored position and restart on an upgraded plugin.
+		inst, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+		is.NoErr(err)
+		is.Equal(inst.State, nil)
+		is.Equal(inst.LastActiveConfig, src.Instance.Config)
+		inst.Init(log.Nop(), newLifecycleTestPersister(db))
+
+		upgradedMock := mock.NewSourcePlugin(ctrl)
+		dispenser := mock.NewDispenser(ctrl)
+		dispenser.EXPECT().DispenseSource().Return(upgradedMock, nil)
+		conn, err := inst.Connector(ctx, fakePluginFetcher{inst.Plugin: dispenser})
+		is.NoErr(err)
+		upgraded := conn.(*Source)
+
+		// No LifecycleOnCreated (gomock fails an unexpected call).
+		upgradedMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+		upgradedMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{}).Return(pconnector.SourceOpenResponse{}, nil)
+		expectSourceRun(upgradedMock)
+		upgradedMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+		is.NoErr(upgraded.Open(ctx))
+		is.NoErr(upgraded.Teardown(ctx))
+	})
+
+	t.Run("updated unimplemented persists new active config before open", func(t *testing.T) {
+		is := is.New(t)
+		ctx := context.Background()
+		ctrl := gomock.NewController(t)
+		db := &inmemory.DB{}
+		src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+		before := Config{Name: "test-name", Settings: map[string]string{"foo": "old"}}
+		src.Instance.LastActiveConfig = before
+
+		srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+		srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.SourceLifecycleOnUpdatedRequest{
+			ConfigBefore: before.Settings,
+			ConfigAfter:  src.Instance.Config.Settings,
+		}).Return(pconnector.SourceLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
+		srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{}).DoAndReturn(
+			func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+				is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+				return pconnector.SourceOpenResponse{}, nil
+			})
+		expectSourceRun(srcMock)
+		srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+		is.NoErr(src.Open(ctx))
+		is.NoErr(src.Teardown(ctx))
+	})
+
+	t.Run("created unimplemented with config change on upgraded plugin sends updated not created", func(t *testing.T) {
+		is := is.New(t)
+		ctx := context.Background()
+		ctrl := gomock.NewController(t)
+		db := &inmemory.DB{}
+		src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+		initial := src.Instance.Config
+
+		srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+		srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+			Return(pconnector.SourceLifecycleOnCreatedResponse{}, pconnector.ErrUnimplemented)
+		srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{}).Return(pconnector.SourceOpenResponse{}, nil)
+		expectSourceRun(srcMock)
+		srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+		is.NoErr(src.Open(ctx))
+		is.NoErr(src.Teardown(ctx))
+
+		inst, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+		is.NoErr(err)
+		inst.Config.Settings = map[string]string{"foo": "updated"}
+		inst.Init(log.Nop(), newLifecycleTestPersister(db))
+
+		upgradedMock := mock.NewSourcePlugin(ctrl)
+		dispenser := mock.NewDispenser(ctrl)
+		dispenser.EXPECT().DispenseSource().Return(upgradedMock, nil)
+		conn, err := inst.Connector(ctx, fakePluginFetcher{inst.Plugin: dispenser})
+		is.NoErr(err)
+		upgraded := conn.(*Source)
+
+		// Upgraded plugin receives "updated", never a second "created".
+		upgradedMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+		upgradedMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.SourceLifecycleOnUpdatedRequest{
+			ConfigBefore: initial.Settings,
+			ConfigAfter:  inst.Config.Settings,
+		}).Return(pconnector.SourceLifecycleOnUpdatedResponse{}, nil)
+		upgradedMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{}).Return(pconnector.SourceOpenResponse{}, nil)
+		expectSourceRun(upgradedMock)
+		upgradedMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+		is.NoErr(upgraded.Open(ctx))
+		is.NoErr(upgraded.Teardown(ctx))
+	})
+}
