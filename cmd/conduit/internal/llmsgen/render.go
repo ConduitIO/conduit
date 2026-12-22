@@ -281,7 +281,12 @@ func renderLLMSTxt(d generatedData) string {
 		"the badger and SQLite state stores commit to stable storage before an upstream ack is released, so a power loss does not lose acknowledged positions. " +
 		"Startup is refused with `store.durability_unsupported` (badger on a macOS volume without `F_FULLFSYNC`) or `store.not_durable` " +
 		"(Postgres with `fsync=off` or `synchronous_commit=off`). The only opt-out, for badger and SQLite, is `db.allowUnsyncedCommits=true`, " +
-		"logged as a warning on every start. Off by default.\n\n")
+		"logged as a warning on every start. Off by default.\n")
+	b.WriteString("- [Source lifecycle provenance unknown](https://github.com/ConduitIO/conduit/blob/main/docs/operations/connector-lifecycle-provenance-unknown.md): " +
+		"every connector start is recorded before the plugin opens, so a source gets the \"created\" lifecycle event only on its first start. " +
+		"A source this Conduit did not create (created by an older version, before an upgrade or during a downgrade), with no stored position " +
+		"and no recorded start, is refused with `connector.lifecycle_provenance_unknown` (the pipeline degrades) instead of getting \"created\". " +
+		"Recreate the connector, or list its ID in `connectors.lifecycle.confirm-first-start` if it has never started; that list is empty by default.\n\n")
 
 	// Static, like Deployment: a runbook link and the exit codes, which no code
 	// path here derives.

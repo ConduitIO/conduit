@@ -103,17 +103,18 @@ func (i *Instance) Snapshot() *Instance {
 	unlock = i.dataRLock()
 	defer unlock()
 	return &Instance{
-		ID:               i.ID,
-		Type:             i.Type,
-		Config:           cloneConfig(i.Config),
-		PipelineID:       i.PipelineID,
-		Plugin:           i.Plugin,
-		ProcessorIDs:     slices.Clone(i.ProcessorIDs),
-		State:            cloneState(i.State),
-		ProvisionedBy:    i.ProvisionedBy,
-		CreatedAt:        i.CreatedAt,
-		UpdatedAt:        i.UpdatedAt,
-		LastActiveConfig: cloneConfig(i.LastActiveConfig),
+		ID:                i.ID,
+		Type:              i.Type,
+		Config:            cloneConfig(i.Config),
+		PipelineID:        i.PipelineID,
+		Plugin:            i.Plugin,
+		ProcessorIDs:      slices.Clone(i.ProcessorIDs),
+		State:             cloneState(i.State),
+		ProvisionedBy:     i.ProvisionedBy,
+		CreatedAt:         i.CreatedAt,
+		UpdatedAt:         i.UpdatedAt,
+		LastActiveConfig:  cloneConfig(i.LastActiveConfig),
+		FirstStartPending: i.FirstStartPending,
 	}
 }
 

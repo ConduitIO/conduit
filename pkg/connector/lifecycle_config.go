@@ -140,8 +140,25 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 	// Read the previous value and set the new one in one critical section, so
 	// both are ordered with every other writer and with Snapshot readers.
 	var prev, set Config
+	var normalized, wasPending bool
 	i.mutate(func() {
 		prev = i.LastActiveConfig
+		wasPending = i.FirstStartPending
+		// Invariant 3 (#3816): the start is recorded below, so the connector
+		// is no longer pending; a record that stayed pending would read as
+		// unstarted again and repeat "created".
+		// guard: connector-active-config-clears-first-start-pending tests=^TestSource_Open_PendingWriteFails_StaysPending$
+		i.FirstStartPending = false
+		// A start with no settings is recorded with an empty map, in Config
+		// as well as in LastActiveConfig (#3816): nil LastActiveConfig
+		// settings mean "never started", and an older Conduit that reads
+		// an empty LastActiveConfig next to a nil Config sends "deleted" at
+		// the next start, which can make a plugin drop what its position
+		// depends on.
+		if i.Config.Settings == nil {
+			i.Config.Settings = map[string]string{}
+			normalized = true
+		}
 		i.LastActiveConfig = i.Config
 		set = i.LastActiveConfig
 	})
@@ -158,7 +175,7 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 	i.activeConfigWrite = finished
 	go func() {
 		defer close(finished)
-		result = i.writeActiveConfig(prev, set)
+		result = i.writeActiveConfig(prev, set, normalized, wasPending)
 	}()
 
 	var err error
@@ -190,7 +207,7 @@ func (i *Instance) persistActiveConfig(ctx context.Context) error {
 // flushes, and waits for this connector's outcome. On failure it puts prev
 // back in memory, unless something else replaced set meanwhile. It may run
 // long after Open gave up; it takes no instance lock.
-func (i *Instance) writeActiveConfig(prev, set Config) error {
+func (i *Instance) writeActiveConfig(prev, set Config, normalized, wasPending bool) error {
 	done := make(chan error, 1) // buffered: the callback must never block the persister
 	// A detached context, as Teardown and ConnectorStopped do: the flush
 	// carries other connectors' writes, and a canceled ctx would fail theirs
@@ -208,6 +225,10 @@ func (i *Instance) writeActiveConfig(prev, set Config) error {
 		i.mutate(func() {
 			if configEqual(i.LastActiveConfig, set) {
 				i.LastActiveConfig = prev
+				i.FirstStartPending = wasPending
+				if normalized && configEqual(i.Config, set) {
+					i.Config.Settings = nil // as the store still holds it
+				}
 			}
 		})
 	}
@@ -259,6 +280,19 @@ func (i *Instance) clearDeleting() {
 	i.Lock()
 	i.deleting = false
 	i.Unlock()
+}
+
+// eventSettings returns the settings a start compares with the
+// LastActiveConfig to decide the lifecycle event: the config's own, or an
+// empty map when the connector has started before (last is non-nil) and its
+// config has none, so that the empty map activeConfigOf recorded for it
+// compares equal and no event is sent. A nil result with a nil last means a
+// connector with no settings that never started: no event, as before.
+func eventSettings(last, current map[string]string) map[string]string {
+	if current == nil && last != nil {
+		return map[string]string{}
+	}
+	return current
 }
 
 // configEqual reports whether a and b have the same name and settings.

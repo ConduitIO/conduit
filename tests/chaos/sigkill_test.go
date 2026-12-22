@@ -50,6 +50,9 @@ func TestMain(m *testing.M) {
 		if os.Getenv(envOnCreatedMode) == envValueTrue {
 			runChildOnCreated() // never returns; always os.Exit's - see oncreated_child.go
 		}
+		if os.Getenv(envProvMode) == envValueTrue {
+			runChildProvenance() // never returns; always os.Exit's - see provenance_child.go
+		}
 		if os.Getenv(envByteCapMode) == envValueTrue {
 			runChildByteCap() // never returns; always os.Exit's - see ack_bytecap_child.go
 		}

@@ -39,6 +39,7 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"reflect"
 	"testing"
@@ -259,8 +260,12 @@ func fieldSeedString(seed int) string {
 // direct marshal will not match the zero value written by the whitelist
 // copy, and the diff names the exact field.
 func TestStore_PrepareSet_WhitelistCoversAllFields(t *testing.T) {
-	for _, connType := range []Type{TypeSource, TypeDestination} {
-		t.Run(connType.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		connType Type
+		pending  bool
+	}{{TypeSource, false}, {TypeSource, true}, {TypeDestination, false}, {TypeDestination, true}} {
+		connType := tc.connType
+		t.Run(fmt.Sprintf("%s/pending=%v", connType, tc.pending), func(t *testing.T) {
 			is := is.New(t)
 			ctx := context.Background()
 
@@ -278,6 +283,14 @@ func TestStore_PrepareSet_WhitelistCoversAllFields(t *testing.T) {
 					continue // set explicitly below, must stay consistent with connType
 				}
 				fillNonZero(t, v.Field(i), &seed)
+			}
+			// FirstStartPending is covered both ways: set, it must be
+			// stored, and the store writes LastActiveConfig as
+			// pendingActiveConfig for older versions (Store.encode, #3816);
+			// unset, the distinct LastActiveConfig must be stored as it is.
+			want.FirstStartPending = tc.pending
+			if tc.pending {
+				want.LastActiveConfig = pendingActiveConfig(want.Config)
 			}
 			switch connType {
 			case TypeSource:

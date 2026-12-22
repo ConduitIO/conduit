@@ -159,19 +159,22 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 		if err = d.Instance.checkActiveConfigWrite(); err != nil {
 			return err
 		}
-		var lifecycleEventTriggered bool
-		lifecycleEventTriggered, err = d.triggerLifecycleEvent(ctx, d.Instance.LastActiveConfig.Settings, d.Instance.Config.Settings)
+		last := d.Instance.LastActiveConfig.Settings
+		current := eventSettings(last, d.Instance.Config.Settings)
+		_, err = d.triggerLifecycleEvent(ctx, last, current)
 		if err != nil {
 			return err
 		}
 
-		if lifecycleEventTriggered {
-			// Invariant 3 (#3813): the config the event was delivered for is
-			// durable before the plugin opens, so a crash after the plugin
-			// wrote anything cannot deliver "created" again. A failed write
-			// fails Open and the plugin is never opened. See
-			// lifecycle_config.go.
-			// guard: connector-destination-lifecycle-config-durable-before-open tests=^TestDestination_Open_ActiveConfigDurableBeforePluginOpen$
+		if last == nil || !d.isEqual(last, current) {
+			// Invariant 3 (#3813, #3816): the start is durable before the
+			// plugin opens, whether the plugin got the event or answered
+			// Unimplemented, and with no settings at all (recorded as an
+			// empty map), so a crash after the plugin wrote anything, or a
+			// later plugin that implements the events, cannot get "created"
+			// again. A failed write fails Open and the plugin is never
+			// opened. See lifecycle_config.go.
+			// guard: connector-destination-lifecycle-config-durable-before-open tests=^TestDestination_Open_(ActiveConfigDurableBeforePluginOpen|UnimplementedLifecycle_RecordsStart)$
 			err = d.Instance.persistActiveConfig(ctx)
 			if err != nil {
 				return err

@@ -87,6 +87,12 @@ func TestServiceLifecycle_StopAndWait_DrainsAndPersists(t *testing.T) {
 	destination, destDispenser := asserterDestination(ctrl, persister, wantRecords, 1)
 	dlq, dlqDispenser := asserterDestination(ctrl, persister, nil, 1)
 	pl.DLQ.Plugin = dlq.Plugin
+	// Each connector has started before, so its Open records nothing (#3816)
+	// and the only flush is the one ConnectorStopped triggers, as the test
+	// requires.
+	for _, c := range []*connector.Instance{source, destination, dlq} {
+		c.LastActiveConfig = connector.Config{Settings: map[string]string{}}
+	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, source.ID)
 	is.NoErr(err)

@@ -55,6 +55,13 @@ type Service struct {
 
 	settingsResolver SettingsResolver
 	engineSettings   map[string]string
+
+	// confirmedFirstStarts are the connector IDs listed in
+	// connectors.lifecycle.confirm-first-start (WithFirstStartConfirmations).
+	confirmedFirstStarts []string
+	// tracking is built by NewService and attached to every instance it
+	// hands out (wire).
+	tracking *lifecycleTracking
 }
 
 // ServiceOption configures a Service at construction.
@@ -75,6 +82,16 @@ func WithRecoveryBound(bound int64) ServiceOption {
 	return func(s *Service) { s.engineSettings = recoveryBoundSettings(bound) }
 }
 
+// WithFirstStartConfirmations sets the connector IDs an operator confirms
+// have never started (Conduit config connectors.lifecycle.confirm-first-start).
+// Such a source gets the "created" lifecycle event on its next start even
+// though it was not created by a version that records connector starts,
+// instead of being refused with CodeConnectorLifecycleProvenanceUnknown. An ID
+// has no effect on any other connector. See lifecycle_provenance.go (#3816).
+func WithFirstStartConfirmations(ids []string) ServiceOption {
+	return func(s *Service) { s.confirmedFirstStarts = slices.Clone(ids) }
+}
+
 // NewService creates a Store-backed implementation of Service.
 func NewService(logger log.CtxLogger, db database.DB, persister *Persister, opts ...ServiceOption) *Service {
 	s := &Service{
@@ -85,6 +102,10 @@ func NewService(logger log.CtxLogger, db database.DB, persister *Persister, opts
 	}
 	for _, o := range opts {
 		o(s)
+	}
+	s.tracking = &lifecycleTracking{confirmed: make(map[string]bool, len(s.confirmedFirstStarts))}
+	for _, id := range s.confirmedFirstStarts {
+		s.tracking.confirmed[id] = true
 	}
 	return s
 }
@@ -111,19 +132,30 @@ func (s *Service) Init(ctx context.Context) error {
 		}
 	}
 
+	reportConfirmations(ctx, s.logger, s.tracking, connectors)
+
 	// The instances are set up before the map is published, so nobody sees a
 	// half-initialized one and the loop never iterates a map others write.
 	for _, conn := range connectors {
 		measure.ConnectorsGauge.WithValues(strings.ToLower(conn.Type.String())).Inc()
 		conn.Init(s.logger, s.persister)
-		conn.settingsResolver = s.settingsResolver
-		conn.engineSettings = s.engineSettings
+		s.wire(conn)
 	}
 
 	s.replaceAll(connectors)
 	s.logger.Info(ctx).Int("count", len(connectors)).Msg("connectors initialized")
 
 	return nil
+}
+
+// wire attaches the service-wide settings to an instance it hands out.
+func (s *Service) wire(conn *Instance) {
+	conn.settingsResolver = s.settingsResolver
+	conn.engineSettings = s.engineSettings
+	// Invariant 3 (#3816): every instance the service hands out refuses a
+	// "created" whose safety its record cannot show, unless confirmed.
+	// guard: connector-service-attaches-lifecycle-tracking tests=^TestService_AttachesLifecycleTracking$
+	conn.lifecycleTracking = s.tracking
 }
 
 func (s *Service) Check(ctx context.Context) error {
@@ -293,9 +325,13 @@ func (s *Service) Create(
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
+	// Invariant 3 (#3816): this version records the connector's first start,
+	// so until then "created" is safe. A connector created by any other
+	// version lacks the flag and is refused instead (lifecycle_provenance.go).
+	// guard: connector-service-create-marks-first-start-pending tests=^TestService_AttachesLifecycleTracking$
+	conn.FirstStartPending = true
 	conn.Init(s.logger, s.persister)
-	conn.settingsResolver = s.settingsResolver
-	conn.engineSettings = s.engineSettings
+	s.wire(conn)
 
 	if p == ProvisionTypeDLQ {
 		// do not persist the instance, just return the connector
