@@ -274,7 +274,7 @@ func (*Store) encode(c *Instance) ([]byte, error) {
 	if c.FirstStartPending {
 		// Invariant 3 (#3816): an older version must neither send "created"
 		// to a pending connector nor "deleted" when it deletes one.
-		// guard: connector-store-pending-start-hides-created-from-older-versions tests=^TestStore_FirstStartPending_OlderVersion(RefusesStart|SkipsDeleted)$
+		// guard: connector-store-pending-start-hides-created-from-older-versions tests=^TestStore_FirstStartPending_OlderVersion(RefusesStart|DeleteNeedsForce)$
 		c.LastActiveConfig = pendingActiveConfig(c.Config)
 	}
 	b, err := json.Marshal(c)
@@ -350,9 +350,10 @@ const FirstStartPendingSettingKey = "conduit-internal.firstStartPending"
 // operator's env.allow says (parseRef: only ${NAME} is supported). There, the
 // failure refuses a start before the "created" event (so it cannot send
 // "created" and then lose its asynchronous LastActiveConfig write to a crash),
-// and it skips "deleted" while still deleting the connector (so a Postgres
-// source whose slot name another connector uses does not drop that slot). See
-// ConduitIO/conduit#3816 and #3818.
+// and it refuses a plain delete with connector.delete_hook_unresolvable
+// (checkDeleteHook), while a forced delete deletes the connector without
+// "deleted" (so a Postgres source whose slot name another connector uses
+// does not drop that slot). See ConduitIO/conduit#3816 and #3818.
 const firstStartPendingSettingValue = "${conduit-internal: first start pending, written by Conduit v0.24 or later, see ConduitIO/conduit#3816}"
 
 // pendingActiveConfig is the LastActiveConfig encode stores for a pending

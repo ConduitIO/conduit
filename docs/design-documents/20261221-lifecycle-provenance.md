@@ -127,9 +127,22 @@ v0.21 to v0.23 see a `LastActiveConfig` that differs from the config and resolve
 (`pluginSettings(oldConfig, useEvent)`, `pkg/connector/source.go:1364` at v0.23.0). A malformed reference fails that
 resolution whatever `env.allow` says, so:
 
-- a start fails before the plugin opens and before any event, with `config.env_ref_malformed`;
-- a delete skips "deleted" with a warning and deletes the connector, which is v0.21's rule for settings that no longer
-  resolve (`source.go:1152` at v0.21.0).
+- a start fails before the plugin opens and before any event, with `config.env_ref_malformed`. `Configure` has run by
+  then (`Source.Open` calls `configure` before `triggerLifecycleEvent`, `source.go:357-363` at v0.23.0), and the
+  failed open tears the plugin down. That is harmless: in SDK v0.18 `Configure` only parses the settings and calls the
+  connector config's `Validate`, and the SDK acceptance suite requires `Configure` then `Teardown` to succeed without
+  leaks, because Conduit does exactly that when a connector is created (`TestSource_Configure_Success`). The `Validate`
+  of every bundled connector (file, generator, kafka, log, postgres, s3) only parses and checks values; the file
+  connector's also `os.Stat`s its path. None writes anything outside the process. Kinesis and Vitess, the other
+  connectors with lifecycle hooks, were not re-read for this; their hooks are `OnCreated`, which never runs here.
+- a plain delete is refused with `connector.delete_hook_unresolvable` (`checkDeleteHook`, `delete_force.go:80-112`,
+  called from `Service.Delete` at `service.go:343`, both at v0.23.0; v0.21.0 and v0.22.0 have the same check). The
+  connector stays. A forced delete, `DELETE /v1/connectors/{id}?force=true` (gRPC `DeleteConnectorRequest{id, force:
+  true}`; v0.23.0 has no CLI or MCP command that deletes a single connector), deletes it, skips the plugin's deletion
+  hook and sends no "deleted", so a Postgres source drops no slot. A pipeline that holds such a connector is deleted
+  after its connectors are force-deleted. A file-provisioned connector cannot be deleted through the API, and removing
+  it from its file is refused with the same code (v0.23.0 `docs/operations/connector-delete-hook.md`); upgrade back to
+  v0.24 to remove it.
 
 The key sits outside the reserved `conduit.` namespace on purpose: those versions strip reserved keys before resolving,
 which would remove the poison. This version's `Store.decode` turns the stored value back into "no `LastActiveConfig`"
@@ -140,7 +153,7 @@ in user settings at create, update and configure, because a user-set key would m
 pending. A pending source therefore gets "created" at most
 once in total, from this version, which records it synchronously before the plugin opens
 (`TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce`, `TestStore_FirstStartPending_OlderVersionRefusesStart`,
-`TestStore_FirstStartPending_OlderVersionSkipsDeleted`,
+`TestStore_FirstStartPending_OlderVersionDeleteNeedsForce`,
 `TestStore_FirstStartPending_FlagDroppedByOlderVersion_StillPending`, `TestPluginSettings_StripsFirstStartPendingKey`).
 
 The cost is on the older version: a source created on this version and never started cannot be started there. The
@@ -214,7 +227,7 @@ every pipeline. Rejected: the refusal is per source.
 | downgrade, a source created and started by the older version, upgrade again | no `FirstStartPending`: refused | the code | `TestUpgrade_DowngradeThenReupgrade_Refused` |
 | downgrade, the older version (v0.21 to v0.23) starts a source this version created and never started, SIGKILL, upgrade again | the older version cannot resolve the pending key and refuses the start before any event; this version sends "created" once | `config.env_ref_malformed` on the older version | `TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce` (fails at `fbabda3a` with "created" 2 times), `TestStore_FirstStartPending_OlderVersionRefusesStart` |
 | same, the older version rewrites the record (an API update) | `FirstStartPending` dropped, the pending key kept: still read as pending here, "created" at its first start | nothing | `TestStore_FirstStartPending_FlagDroppedByOlderVersion_StillPending` |
-| the older version (v0.21 to v0.23) deletes a pending connector | "deleted" skipped with a warning, the connector deleted; a Postgres source drops no slot | the older version's warning | `TestStore_FirstStartPending_OlderVersionSkipsDeleted` |
+| the older version (v0.21 to v0.23) deletes a pending connector | a plain delete is refused and the connector stays; `?force=true` deletes it with no "deleted", so a Postgres source drops no slot; a file-provisioned one can only be removed after upgrading back | `connector.delete_hook_unresolvable`; with force, the delete warning and `conduit_connector_force_deletes_total` | `TestStore_FirstStartPending_OlderVersionDeleteNeedsForce` |
 | rollback to v0.20 or older, then start or delete a pending connector | "updated" or "deleted" with the pending key in the settings, never "created"; a Postgres delete can drop another connector's same-name slot | nothing | none: unsupported rollback, stated in the release notes |
 | a pending `LastActiveConfig` reaches an event on this version, or a user sets the pending key | stripped from event settings; refused in user settings | `connector.reserved_setting` | `TestPluginSettings_StripsFirstStartPendingKey`, `TestCheckReservedSettings_RefusesFirstStartPendingKey` |
 | the first-start write fails for a pending connector | Open fails; `FirstStartPending` and `LastActiveConfig` are put back, so the retry is still a first start | `connector.state_persist_failed` | `TestSource_Open_PendingWriteFails_StaysPending` |
@@ -271,10 +284,10 @@ position and no recorded start. Pending connectors it started are covered above.
 - `pkg/connector/lifecycle_provenance_test.go`: the decision (pending and not pending, confirmed, confirmation of
   another connector, position backfill, no settings), `Unimplemented` "created" and "updated" recorded for sources and
   destinations, the stored form of a pending connector as v0.21 to v0.23 resolve it (start refused with
-  `config.env_ref_malformed` before "created", delete without "deleted", with and without an `env.allow`), the
-  encode/decode round trip, a record whose flag an older version dropped, the key stripped from event settings and
-  refused in user settings, a failed first-start write that keeps the connector pending, the Service attaching the
-  tracking and setting the flag, and the recreate remedy through the Service.
+  `config.env_ref_malformed` before "created", plain delete refused, forced delete without "deleted", with and without
+  an `env.allow`), the encode/decode round trip, a record whose flag an older version dropped, the key stripped from
+  event settings and refused in user settings, a failed first-start write that keeps the connector pending, the
+  Service attaching the tracking and setting the flag, and the recreate remedy through the Service.
 - `tests/chaos/provenance_sigkill_test.go`: one kill-and-upgrade case per scenario, over a real badger store, with
   child processes that go through `connector.Service` and a plugin that records each "created" with an fsync. Run
   against `main` (with the confirmation option stubbed out), five of the six original cases fail with "created"

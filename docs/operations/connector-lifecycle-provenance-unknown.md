@@ -25,8 +25,9 @@ refuses to send "created".
 
 The same refusal applies after a downgrade and an upgrade back to sources the older version created. Sources this
 version created and never started cannot start on v0.21 to v0.23 (they fail there with `config.env_ref_malformed`),
-so they are still pending after the upgrade back and get "created" at their first start here. Roll back only to v0.21
-or later; see the v0.24.0 release notes.
+so they are still pending after the upgrade back and get "created" at their first start here. Deleting one there needs
+force, `DELETE /v1/connectors/{id}?force=true`; a plain delete is refused with `connector.delete_hook_unresolvable`.
+Roll back only to v0.21 or later; see the v0.24.0 release notes.
 
 Sources with a stored position are not affected, and neither are sources with no settings, destinations, or sources
 created by this version.

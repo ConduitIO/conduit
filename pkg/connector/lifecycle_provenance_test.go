@@ -32,6 +32,7 @@ import (
 	"github.com/goccy/go-json"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
 )
 
 // Tests for #3816: every start is recorded, whatever the plugin answers, and
@@ -485,16 +486,47 @@ func TestStore_FirstStartPending_OlderVersionRefusesStart(t *testing.T) {
 	}
 }
 
-// TestStore_FirstStartPending_OlderVersionSkipsDeleted: deleting a pending
-// connector on v0.21 to v0.23 sends no "deleted" and still deletes it. A
-// "deleted" would make a Postgres source drop the slot named in its settings,
-// which, with the default name, can be another connector's slot.
-func TestStore_FirstStartPending_OlderVersionSkipsDeleted(t *testing.T) {
+// v023Delete is v0.23.0's Service.Delete up to the plugin call
+// (service.go:343, delete_force.go:80-112, then Instance.Close sending the
+// event through triggerLifecycleEvent at source.go:1267): it returns the error
+// that refuses the delete, or the event the plugin gets ("" for none). v0.21.0
+// and v0.22.0 have the same checkDeleteHook. A refused delete keeps the
+// connector; a forced one deletes it.
+func v023Delete(allow *env.Allowlist, lastActive map[string]string, force bool) (string, error) {
+	if lastActive != nil {
+		// checkDeleteHook: pluginSettings(LastActiveConfig, useEvent)
+		if _, err := env.ResolveSettings(allow, lastActive); err != nil {
+			if !force {
+				ce := conduiterr.New(v023CodeDeleteHookUnresolvable, "connector cannot be deleted: "+err.Error())
+				return "", ce
+			}
+		}
+	}
+	return v023Event(allow, lastActive, nil)
+}
+
+// v023CodeDeleteHookUnresolvable is v0.23.0's
+// connector.delete_hook_unresolvable (codes.go:71), registered here under a
+// test-only name because this version does not have it.
+var v023CodeDeleteHookUnresolvable = conduiterr.Register("test.v023.connector.delete_hook_unresolvable", codes.FailedPrecondition)
+
+// TestStore_FirstStartPending_OlderVersionDeleteNeedsForce: on v0.21 to v0.23
+// a plain delete of a pending connector is refused (its stored settings do
+// not resolve, so the deletion hook cannot run), and a forced delete
+// (DELETE /v1/connectors/{id}?force=true) deletes it and sends no "deleted".
+// A "deleted" would make a Postgres source drop the slot named in its
+// settings, which, with the default name, can be another connector's slot.
+func TestStore_FirstStartPending_OlderVersionDeleteNeedsForce(t *testing.T) {
 	for _, allow := range allowlists(t) {
 		is := is.New(t)
 		_, _, old := storePending(context.Background(), t, map[string]string{"foo": "bar"})
-		event, err := v023Event(allow, old.LastActiveConfig.Settings, nil)
-		is.NoErr(err) // the delete goes on
+
+		event, err := v023Delete(allow, old.LastActiveConfig.Settings, false)
+		is.Equal(conduiterr.ReasonOf(err), v023CodeDeleteHookUnresolvable.String())
+		is.Equal(event, "")
+
+		event, err = v023Delete(allow, old.LastActiveConfig.Settings, true)
+		is.NoErr(err) // deleted
 		is.Equal(event, "")
 	}
 }
