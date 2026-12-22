@@ -1,0 +1,13 @@
+# Postgres for the built-in postgres v0.28.5 upgrade test (run.sh). Unique project name (upgpg) and port 56851,
+# so it does not collide with other stacks.
+name: upgpg
+services:
+  pg:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    environment: {POSTGRES_PASSWORD: pw, POSTGRES_DB: src}
+    ports: ["127.0.0.1:56851:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "src"]
+      interval: 2s
+      retries: 30

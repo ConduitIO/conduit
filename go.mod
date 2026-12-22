@@ -15,7 +15,7 @@ require (
 	github.com/conduitio/conduit-connector-generator v0.11.2
 	github.com/conduitio/conduit-connector-kafka v0.21.1
 	github.com/conduitio/conduit-connector-log v0.9.2
-	github.com/conduitio/conduit-connector-postgres v0.28.4
+	github.com/conduitio/conduit-connector-postgres v0.28.5
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-s3 v0.18.2
 	github.com/conduitio/conduit-connector-sdk v0.18.5
