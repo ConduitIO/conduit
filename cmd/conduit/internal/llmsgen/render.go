@@ -259,6 +259,12 @@ func renderLLMSTxt(d generatedData) string {
 		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack_no_progress` count means a record the destination rejects " +
 		"and the default dead-letter queue does not take. `pipelines.error-recovery.max-same-record-retries` (default `-1`, off; the default will change to `10` " +
 		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
+	b.WriteString("- [Postgres connector stops](https://github.com/ConduitIO/conduit/blob/main/docs/operations/postgres-connector-stops.md): " +
+		"the built-in Postgres connector (v0.28.4 from Conduit v0.24.0) stops where v0.26.0 continued: `postgres.source.key_change_unsupported` " +
+		"(a key-changing UPDATE on a DEFERRABLE, float or array key, or without an unchanged TOASTed column; it repeats on every restart until the change is skipped " +
+		"by hand, and the replication slot holds WAL meanwhile: watch `pg_replication_slots` with `pg_wal_lsn_diff`), `postgres.source.primary_key_changed` " +
+		"(re-snapshot the table), `postgres.source.key_change_resume_mismatch`, `postgres.snapshot.composite_key_type_unsupported`, and the destination's " +
+		"`postgres.destination.old_key_invalid`, `old_key_mismatch`, `old_key_type_mismatch`, `numeric_column_type` and `drift_marker_modified`.\n")
 	b.WriteString("- [Debezium-compatible output](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-compatible-output.md): " +
 		"the built-in Postgres source with `debezium.enabled`, a last `debezium.encode` processor and the Kafka destination write Debezium's topics, keys, envelope, " +
 		"Schema Registry subjects and tombstones (compat `2.6` and `3.5`, Avro or JSON). The pipeline is checked when it starts " +
