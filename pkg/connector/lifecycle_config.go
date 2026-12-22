@@ -227,8 +227,8 @@ func (i *Instance) checkActiveConfigWrite() error {
 	// delete removed the record, and bring the record back.
 	// guard: connector-active-config-refused-while-deleting tests=^TestInstance_Close_ThenOpen_RefusedAndNothingStored$
 	if i.deleting {
-		ce := conduiterr.New(CodeConnectorDeleting, fmt.Sprintf(
-			"connector %q is being deleted; refusing to start it", i.ID))
+		ce := conduiterr.Wrap(CodeConnectorDeleting, fmt.Sprintf(
+			"connector %q is being deleted; refusing to start or delete it again", i.ID), errActiveConfigBusy)
 		ce.Suggestion = "wait for the delete to finish; if it failed, the connector can be started again"
 		return ce
 	}
@@ -241,12 +241,17 @@ func (i *Instance) checkActiveConfigWrite() error {
 		return nil
 	default:
 	}
-	ce := conduiterr.New(CodeConnectorStatePersistFailed, fmt.Sprintf(
+	ce := conduiterr.Wrap(CodeConnectorStatePersistFailed, fmt.Sprintf(
 		"connector %q: the write of its active config from an earlier start is still pending on the state store; "+
-			"refusing to start or delete it until that write ends", i.ID))
+			"refusing to start or delete it until that write ends", i.ID), errActiveConfigBusy)
 	ce.Suggestion = statePersistSuggestion
 	return ce
 }
+
+// errActiveConfigBusy is the cause of every refusal checkActiveConfigWrite
+// returns. Service.Delete matches it to return the refusal even when the
+// delete is forced: force skips the plugin's hook, never this check.
+var errActiveConfigBusy = cerrors.New("connector has a pending active config write or is being deleted")
 
 // clearDeleting undoes Close's deleting mark, for a delete that failed or was
 // rolled back.

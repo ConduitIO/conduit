@@ -157,7 +157,7 @@ Rejected.
 | Open's context ends while waiting | as for the bound below | the start error |
 | the store is slow | Open waits for one commit (and any flush already running) | start latency; `conduit_persister_commit_seconds` |
 | the store hangs, including behind an earlier hung flush that holds the persister's lock | Open waits at most `DefaultActiveConfigPersistTimeout` (30 s), or until its context ends, then fails with `connector.state_persist_failed` without opening the plugin. The bound covers `Persist` too (`TestSource_Open_ActiveConfigWaitBoundedBehindHungFlush`: three Opens behind one hung flush, each returns in its bound; before, the third hung) | the start error; the stalled persister |
-| a start or delete while the write is still in flight | refused at once with `connector.state_persist_failed`; works again once the write ends | the error; `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
+| a start or delete while the write is still in flight | refused at once with `connector.state_persist_failed`, a forced delete included (force skips the plugin's hook, never this check; `Service.Delete` returns the refusal before its force branch, `TestService_Delete_ForcedWhileActiveConfigWritePending_Refused`); works again once the write ends. Refusing rather than waiting keeps the API call short; the write is bounded by the store, so a retry succeeds once it ends | the error; `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
 | the write lands after the bound | memory already holds that value: the next start delivers no event and opens the plugin; a delete delivers "deleted" (the plugin got "created", so its cleanup runs) | `TestSource_Open_RefusedWhileActiveConfigWritePending`, `TestInstance_Close_RefusedWhileActiveConfigWritePending` |
 | the write fails after the bound | the write puts the previous value back; the next start delivers the event again before the plugin opens | `TestSource_Open_LateWriteFailurePutsMemoryBack` |
 | a start between the delete's check (`Instance.Close`) and the record's removal | refused with `connector.deleting`: Close marks the instance as deleting in the same critical section that checks for an in-flight write, so no write can start after the check and bring the record (and its settings) back. A failed delete clears the mark; a rolled-back delete (`Service.Restore`) clears it | the error; `TestInstance_Close_ThenOpen_RefusedAndNothingStored`, `TestService_Delete_FailedOrRolledBackLeavesConnectorStartable` |
@@ -205,7 +205,8 @@ No new metric: a backfill happens once per connector, and a failure already stop
   `connector-source-lifecycle-unknown-state-fails-closed`, `connector-active-config-restored-on-failure`,
   `connector-active-config-wait-bounded`, `connector-source-open-refuses-unknown-state`,
   `connector-source-refuses-pending-active-config`, `connector-destination-refuses-pending-active-config`,
-  `connector-close-refuses-pending-active-config`, `connector-active-config-refused-while-deleting`.
+  `connector-close-refuses-pending-active-config`, `connector-active-config-refused-while-deleting`,
+  `connector-delete-force-does-not-skip-pending-write`.
 
 ## Open questions
 

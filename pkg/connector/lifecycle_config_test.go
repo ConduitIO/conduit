@@ -731,3 +731,96 @@ func TestService_Delete_FailedOrRolledBackLeavesConnectorStartable(t *testing.T)
 	is.NoErr(svc.Restore(ctx, conn))
 	is.True(!deleting())
 }
+
+// gatedTxDB blocks the first NewTransaction after armed is set until release
+// is closed. Only the persister opens transactions here; the store's Set,
+// Get and Delete go straight to the DB, so they are not held.
+type gatedTxDB struct {
+	*inmemory.DB
+	armed   atomic.Bool
+	release chan struct{}
+}
+
+func (g *gatedTxDB) NewTransaction(ctx context.Context, update bool) (database.Transaction, context.Context, error) {
+	if g.armed.CompareAndSwap(true, false) {
+		<-g.release
+	}
+	return g.DB.NewTransaction(ctx, update)
+}
+
+// TestService_Delete_ForcedWhileActiveConfigWritePending_Refused: a start's
+// LastActiveConfig write outlived its bound. A forced delete must still be
+// refused: force skips the plugin's hook, but removing the record now would
+// let the late write put it back, settings included. Once the write has
+// landed, the forced delete goes through and the record stays gone.
+func TestService_Delete_ForcedWhileActiveConfigWritePending_Refused(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &gatedTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	persister := newLifecycleTestPersister(db)
+	svc := NewService(log.Nop(), db, persister)
+	ctrl := gomock.NewController(t)
+
+	cfg := Config{Name: "conn", Settings: map[string]string{"password": "s3cret"}}
+	conn, err := svc.Create(ctx, "forced-delete", TypeSource, "test-plugin", "pipeline", cfg, ProvisionTypeAPI)
+	is.NoErr(err)
+	conn.activeConfigPersistTimeout = 100 * time.Millisecond
+
+	srcMock := mock.NewSourcePlugin(ctrl)
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().LifecycleOnDeleted(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnDeletedResponse{}, nil).AnyTimes()
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).AnyTimes()
+	dispenser := mock.NewDispenser(ctrl)
+	dispenser.EXPECT().DispenseSource().Return(srcMock, nil).AnyTimes()
+	fetcher := fakePluginFetcher{conn.Plugin: dispenser}
+
+	c, err := conn.Connector(ctx, fetcher)
+	is.NoErr(err)
+	db.armed.Store(true)
+	err = c.(*Source).Open(ctx)
+	is.True(cerrors.Is(err, context.DeadlineExceeded)) // the write is still in flight
+
+	err = svc.Delete(WithForceDelete(ctx), conn.ID, fetcher)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+	got, err := svc.Get(ctx, conn.ID)
+	is.NoErr(err)
+	is.True(got == conn)
+
+	close(db.release)
+	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
+	is.Equal(storedActiveConfig(ctx, t, db, conn.ID), cfg)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = svc.Delete(WithForceDelete(ctx), conn.ID, fetcher)
+		if !cerrors.Is(err, errActiveConfigBusy) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond) // the write's goroutine ends just after its callback
+	}
+	is.NoErr(err)
+	_, err = NewStore(db, log.Nop()).Get(ctx, conn.ID)
+	is.True(cerrors.Is(err, database.ErrKeyNotExist))
+}
+
+// TestService_Delete_RefusedByOtherDeleteKeepsItsMark: a delete refused
+// because another delete is under way must not clear that delete's mark, or
+// a start could slip in before the other delete removes the record.
+func TestService_Delete_RefusedByOtherDeleteKeepsItsMark(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	svc := NewService(log.Nop(), &inmemory.DB{}, nil)
+	conn := startedDeleteTestConnector(t, ctx, svc, TypeSource)
+	conn.Lock()
+	conn.deleting = true // another delete passed Close and is removing the record
+	conn.Unlock()
+
+	err := svc.Delete(WithForceDelete(ctx), conn.ID, fakePluginFetcher{})
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorDeleting.String())
+	conn.Lock()
+	defer conn.Unlock()
+	is.True(conn.deleting)
+}
