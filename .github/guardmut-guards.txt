@@ -44,6 +44,7 @@ connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
 connector-reserved-setting-configure
 connector-reserved-setting-create
+connector-reserved-setting-refuses-first-start-pending-key
 connector-reserved-setting-result
 connector-reserved-setting-update
 connector-restore-config-no-store-write-in-txn

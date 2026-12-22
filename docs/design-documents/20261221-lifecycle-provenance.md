@@ -120,20 +120,44 @@ source would get "created" a second time. Nothing that version writes before the
 afterwards: it writes nothing at boot, its pipeline status write races the source's Open (classic) or follows it
 (arch-v2, `announceRunning`), and it writes nothing for a start that never had a record acked.
 
-So the record is written so that an older version sends no event at all. While `FirstStartPending` is set,
-`Store.encode` writes `LastActiveConfig` as a copy of `Config`, and `Store.decode` drops the copy again. An older
-version decodes the copy as a recorded start: its `isEqual` finds the two equal and it sends nothing, whatever it then
-does. When it rewrites the record (an API update, any acked record), its encoder drops `FirstStartPending` and keeps
-the copy, so this version also reads a recorded start and never sends "created". In both cases a pending source gets
-"created" at most once in total, and only from a version that records it synchronously before the plugin opens
-(`TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce`, `TestStore_FirstStartPending_OlderVersionSendsNoEvent`,
-`TestStore_FirstStartPendingDropped_ReadsAsStarted`).
+So the record is written so that an older version can neither start a pending connector nor tell it "deleted".
+While `FirstStartPending` is set, `Store.encode` writes `LastActiveConfig` as the connector's settings plus one key,
+`conduit-internal.firstStartPending`, whose value is a malformed environment reference (`${conduit-internal: ...}`).
+v0.21 to v0.23 see a `LastActiveConfig` that differs from the config and resolve it for the event
+(`pluginSettings(oldConfig, useEvent)`, `pkg/connector/source.go:1364` at v0.23.0). A malformed reference fails that
+resolution whatever `env.allow` says, so:
 
-The cost is on the other side: a pending source that an older version starts never gets "created". A connector that
-sets up on "created" then refuses with its own error (Kinesis and Vitess: their start-position guards, because they
-see a start that is not their first and have no position), and the operator recreates it. No record is skipped. An
-older version that deletes such a connector sends it "deleted" (it reads the copy as a recorded start); Postgres
-then drops its replication slot if it exists, which is what a delete asks for.
+- a start fails before the plugin opens and before any event, with `config.env_ref_malformed`;
+- a delete skips "deleted" with a warning and deletes the connector, which is v0.21's rule for settings that no longer
+  resolve (`source.go:1152` at v0.21.0).
+
+The key sits outside the reserved `conduit.` namespace on purpose: those versions strip reserved keys before resolving,
+which would remove the poison. This version's `Store.decode` turns the stored value back into "no `LastActiveConfig`"
+when `FirstStartPending` is set or the key is present, because an older version that rewrites the record (an API
+update) drops `FirstStartPending` but keeps the key, and it cannot have started the connector. This version treats the
+key as reserved (`isReservedSetting`): it is stripped from lifecycle-event settings, so no plugin sees it, and refused
+in user settings at create, update and configure, because a user-set key would make a started connector read as
+pending. A pending source therefore gets "created" at most
+once in total, from this version, which records it synchronously before the plugin opens
+(`TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce`, `TestStore_FirstStartPending_OlderVersionRefusesStart`,
+`TestStore_FirstStartPending_OlderVersionSkipsDeleted`,
+`TestStore_FirstStartPending_FlagDroppedByOlderVersion_StillPending`, `TestPluginSettings_StripsFirstStartPendingKey`).
+
+The cost is on the older version: a source created on this version and never started cannot be started there. The
+operator upgrades again or recreates the connector on the older version. No record is skipped.
+
+An earlier revision stored a plain copy of `Config`, so that an older version sent no event at all. A delete on the
+older version then sent "deleted". The Postgres source acts on "deleted" by terminating the holder of the slot named
+in its settings and dropping it. With the default name `conduitslot`, that can be another connector's slot
+([`ConduitIO/conduit-connector-postgres#557`](https://github.com/ConduitIO/conduit-connector-postgres/issues/557);
+the engine-side duplicate check is #3822). The malformed reference closes that path for pending connectors. It
+does not change it for started ones, where it predates this change.
+
+**Roll back only to v0.21 or later.** v0.20 and older do not resolve the previous settings for an event. They see the
+stored `LastActiveConfig` as a recorded start, so a pending connector gets "updated" at its start, or "deleted" at its
+delete, with the pending key in the settings. Neither sends "created". A connector that sets up on "created" then
+starts without its setup, and a Postgres delete can drop a slot another connector uses. This is the residual risk of a
+rollback to v0.20 or older, and the release notes say not to do it.
 
 A source that an older version creates (during a downgrade) has no `FirstStartPending`, so it is refused like one
 created before the upgrade (`TestUpgrade_DowngradeThenReupgrade_Refused`).
@@ -169,8 +193,8 @@ gap: an older version can start a source and be killed before it rewrites the pi
 follows or races the source's Open), so the stamp is still there and the source got "created" twice. A fingerprint
 of the store written by each tracking boot (a "last writer" record) has the same gap: the older version writes
 nothing at all before the source reads, so every fingerprint still matches. Detection after the fact cannot work
-when the older version leaves no trace; the store has to make the older version send nothing. Rejected for D's
-flag plus the `LastActiveConfig` copy.
+when the older version leaves no trace; the store has to stop the older version from starting the connector. Rejected
+for D's flag plus the pending key in `LastActiveConfig`.
 
 **E. Refuse at `Init` (block the whole engine) instead of at the source's start.** One unknown connector would stop
 every pipeline. Rejected: the refusal is per source.
@@ -188,9 +212,11 @@ every pipeline. Rejected: the refusal is per source.
 | operator confirms a source that did run | "created" is sent: the operator's assertion is trusted. This is the unsafe path the name warns about | the warning lines | none (by design) |
 | confirmation names another connector | still refused | the `Init` warning for the unused entry | `TestSource_Open_ConfirmationOfAnotherConnector_StillRefuses` |
 | downgrade, a source created and started by the older version, upgrade again | no `FirstStartPending`: refused | the code | `TestUpgrade_DowngradeThenReupgrade_Refused` |
-| downgrade, the older version starts a source this version created and never started, SIGKILL before its asynchronous `LastActiveConfig` write, upgrade again | the older version read `LastActiveConfig` = `Config` (the copy) and sent no event; this version sends "created" once | nothing | `TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce` (fails at `fbabda3a` with "created" 2 times), `TestStore_FirstStartPending_OlderVersionSendsNoEvent` |
-| same, the older version rewrites the record (an update, an acked record) | `FirstStartPending` dropped, the copy reads as a recorded start: never "created". A connector that sets up on "created" refuses with its own error (Kinesis, Vitess); the operator recreates it | the connector's own code | `TestStore_FirstStartPendingDropped_ReadsAsStarted` |
-| the older version deletes a pending connector | it sends "deleted" (it reads the copy as a recorded start) | nothing | none: older-version behavior |
+| downgrade, the older version (v0.21 to v0.23) starts a source this version created and never started, SIGKILL, upgrade again | the older version cannot resolve the pending key and refuses the start before any event; this version sends "created" once | `config.env_ref_malformed` on the older version | `TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce` (fails at `fbabda3a` with "created" 2 times), `TestStore_FirstStartPending_OlderVersionRefusesStart` |
+| same, the older version rewrites the record (an API update) | `FirstStartPending` dropped, the pending key kept: still read as pending here, "created" at its first start | nothing | `TestStore_FirstStartPending_FlagDroppedByOlderVersion_StillPending` |
+| the older version (v0.21 to v0.23) deletes a pending connector | "deleted" skipped with a warning, the connector deleted; a Postgres source drops no slot | the older version's warning | `TestStore_FirstStartPending_OlderVersionSkipsDeleted` |
+| rollback to v0.20 or older, then start or delete a pending connector | "updated" or "deleted" with the pending key in the settings, never "created"; a Postgres delete can drop another connector's same-name slot | nothing | none: unsupported rollback, stated in the release notes |
+| a pending `LastActiveConfig` reaches an event on this version, or a user sets the pending key | stripped from event settings; refused in user settings | `connector.reserved_setting` | `TestPluginSettings_StripsFirstStartPendingKey`, `TestCheckReservedSettings_RefusesFirstStartPendingKey` |
 | the first-start write fails for a pending connector | Open fails; `FirstStartPending` and `LastActiveConfig` are put back, so the retry is still a first start | `connector.state_persist_failed` | `TestSource_Open_PendingWriteFails_StaysPending` |
 | the record write at a first start fails | as #3814: Open fails, plugin unopened, memory put back, retried | `connector.state_persist_failed` | #3814 tests |
 | a source with no settings, started once, later given settings | "updated" with an empty before-config, never "created" | nothing | `TestSource_NoSettingsThenSettings_GetsUpdatedNotCreated` |
@@ -214,16 +240,19 @@ Sources whose plugin is built on the connector SDK and that ran under any Condui
 recorded start already (the SDK's default `LifecycleOnCreated` returns nil, so the start was recorded) and are not
 affected.
 
-**Store format.** Additive. The connector record gains `FirstStartPending` (omitted when false); older versions
-ignore it when reading (encoding/json, no unknown-field check) and drop it when they rewrite the record, which is safe
-(above). While it is set, the stored `LastActiveConfig` is a copy of `Config`, a value every version reads. No other
-key and no pipeline record change. `TestStore_PrepareSet_WhitelistCoversAllFields` covers the field both ways.
+**Store format.** Additive. The connector record gains `FirstStartPending` (omitted when false); older versions ignore
+it when reading (encoding/json, no unknown-field check) and drop it when they rewrite the record, which is safe (above).
+While it is set, the stored `LastActiveConfig` holds the settings plus `conduit-internal.firstStartPending`, a value
+every version decodes and v0.21 to v0.23 cannot resolve. No pipeline record changes.
+`TestStore_PrepareSet_WhitelistCoversAllFields` covers the field both ways.
 
-**Rollback.** An older version reads every record this version wrote. Recorded starts stay recorded (older versions
-keep `LastActiveConfig`). A connector with no settings was stored with an empty map in both its config and its
-`LastActiveConfig`, which older versions compare as equal, so they send no event (`TestSource_Open_NoSettingsWithPosition_RecordsStartOnce`
-checks both are stored). A pending connector sends no event either (the copy). The older version keeps the gaps this
-change closes for the connectors it creates while it runs.
+**Rollback.** An older version reads every record this version wrote. Recorded starts stay recorded (older versions keep
+`LastActiveConfig`). A connector with no settings was stored with an empty map in both its config and its
+`LastActiveConfig`, which older versions compare as equal, so they send no event
+(`TestSource_Open_NoSettingsWithPosition_RecordsStartOnce` checks both are stored). A pending connector cannot start on
+v0.21 to v0.23 and is deleted there without "deleted" (above). Roll back only to v0.21 or later: v0.20 and older read a
+pending connector as started (above). The older version keeps the gaps this change closes for the connectors it creates
+while it runs.
 
 **Re-upgrade.** Connectors the older version created have no `FirstStartPending` and are refused if they have no
 position and no recorded start. Pending connectors it started are covered above.
@@ -240,22 +269,26 @@ position and no recorded start. Pending connectors it started are covered above.
 ## Tests
 
 - `pkg/connector/lifecycle_provenance_test.go`: the decision (pending and not pending, confirmed, confirmation of
-  another connector, position backfill, no settings), `Unimplemented` "created" and "updated" recorded for sources
-  and destinations, the stored form of a pending connector as v0.23.0 reads it (no event, for settings, empty
-  settings and none), a record whose flag an older version dropped, a failed first-start write that keeps the
-  connector pending, the Service attaching the tracking and setting the flag, and the recreate remedy through the
-  Service.
+  another connector, position backfill, no settings), `Unimplemented` "created" and "updated" recorded for sources and
+  destinations, the stored form of a pending connector as v0.21 to v0.23 resolve it (start refused with
+  `config.env_ref_malformed` before "created", delete without "deleted", with and without an `env.allow`), the
+  encode/decode round trip, a record whose flag an older version dropped, the key stripped from event settings and
+  refused in user settings, a failed first-start write that keeps the connector pending, the Service attaching the
+  tracking and setting the flag, and the recreate remedy through the Service.
 - `tests/chaos/provenance_sigkill_test.go`: one kill-and-upgrade case per scenario, over a real badger store, with
   child processes that go through `connector.Service` and a plugin that records each "created" with an fsync. Run
   against `main` (with the confirmation option stubbed out), five of the six original cases fail with "created"
   delivered; the new-source case passes on both. `TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce` runs
-  v0.23.0's start decision (its `isEqual`, on the record as its decoder reads it) in a child that is SIGKILLed before
-  any write, then this version: at `fbabda3a` (the marker design) the plugin got "created" twice.
+  v0.23.0's start decision (its `isEqual` and its resolution of the previous settings, on the record as its decoder
+  reads it) in a child, SIGKILLed if it starts, then this version: at `fbabda3a` (the marker design) the plugin got
+  "created" twice; now v0.23.0 refuses the start and this version sends "created" once.
 - Guards (`// guard:`), each killed by `tools/guardmut`: `connector-source-provenance-unknown-refuses`,
   `connector-service-attaches-lifecycle-tracking`, `connector-service-create-marks-first-start-pending`,
   `connector-active-config-clears-first-start-pending`,
-  `connector-store-pending-start-hides-created-from-older-versions`, `connector-store-pending-start-reads-unstarted`,
-  and the existing `connector-source-lifecycle-config-durable-before-open` and
+  `connector-store-pending-start-hides-created-from-older-versions` (the pending key's write),
+  `connector-store-pending-start-reads-unstarted` (its read),
+  `connector-reserved-setting-refuses-first-start-pending-key` (its strip from event settings and refusal in user
+  settings), and the existing `connector-source-lifecycle-config-durable-before-open` and
   `connector-destination-lifecycle-config-durable-before-open`, whose tests now include the `Unimplemented` cases.
 
 `tests/upgrade/resume` builds a real older binary, but it drives standalone plugins and has no plugin that answers

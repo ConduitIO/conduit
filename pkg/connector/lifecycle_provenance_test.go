@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	"github.com/conduitio/conduit/pkg/plugin/connector/mock"
@@ -363,88 +364,180 @@ func seedConnector(ctx context.Context, t *testing.T, db database.DB, id, pipeli
 	}
 }
 
-// v023Record is what v0.23.0 reads from a connector record to decide the
-// lifecycle event at a start (Source.Open: triggerLifecycleEvent with
-// LastActiveConfig.Settings and Config.Settings), decoded with encoding/json
-// as its Store.decode does (unknown fields ignored).
+// v023Record is what v0.21 to v0.23 read from a connector record to decide
+// the lifecycle event (Source.triggerLifecycleEvent with
+// LastActiveConfig.Settings and Config.Settings), decoded as their
+// Store.decode does (go-json, unknown fields ignored).
 type v023Record struct {
 	Config           struct{ Settings map[string]string }
 	LastActiveConfig struct{ Settings map[string]string }
 }
 
-// v023SendsEvent is v0.23.0's decision: an event is sent when its isEqual
-// (source.go:1475) says the two settings maps differ.
-func v023SendsEvent(r v023Record) bool {
-	a, b := r.LastActiveConfig.Settings, r.Config.Settings
-	if len(a) != len(b) || (a != nil) != (b != nil) {
-		return true
+// v023Event is v0.23.0's Source.triggerLifecycleEvent (source.go:1356-1420)
+// without the plugin call: it returns the event v0.23.0 would send for
+// oldConfig to newConfig ("" for none), or the error that fails the start.
+// isEqual is source.go:1475; the settings go through env.ResolveSettings, as
+// its pluginSettings does for events (its reserved-key strip does not apply:
+// FirstStartPendingSettingKey is outside the reserved namespace). allow is the
+// operator's env.allow, which a malformed reference does not depend on.
+func v023Event(allow *env.Allowlist, oldConfig, newConfig map[string]string) (string, error) {
+	if v023IsEqual(oldConfig, newConfig) {
+		return "", nil
 	}
-	for k, v := range a {
-		if w, ok := b[k]; !ok || v != w {
-			return true
+	if oldConfig != nil {
+		if _, err := env.ResolveSettings(allow, oldConfig); err != nil {
+			if newConfig == nil {
+				return "", nil // "deleted" skipped with a warning; the delete goes on
+			}
+			return "", err
 		}
 	}
-	return false
+	switch {
+	case oldConfig == nil && newConfig != nil:
+		return "created", nil
+	case oldConfig != nil && newConfig != nil:
+		return "updated", nil
+	case oldConfig != nil && newConfig == nil:
+		return "deleted", nil
+	}
+	return "", nil
 }
 
-// TestStore_FirstStartPending_OlderVersionSendsNoEvent: a connector this
-// version created and has not started is stored so that v0.23.0, opening the
-// store after a downgrade, sends it no lifecycle event at all. v0.23.0 writes
-// LastActiveConfig asynchronously, so a "created" it sent could be lost by a
-// SIGKILL and sent again by this version after the source had read (#3816).
-// This version still reads the connector as pending, with no LastActiveConfig.
-func TestStore_FirstStartPending_OlderVersionSendsNoEvent(t *testing.T) {
+// v023IsEqual is v0.23.0's Source.isEqual.
+func v023IsEqual(cfg1, cfg2 map[string]string) bool {
+	if len(cfg1) != len(cfg2) {
+		return false
+	}
+	for k, v := range cfg1 {
+		if w, ok := cfg2[k]; !ok || v != w {
+			return false
+		}
+	}
+	return (cfg1 != nil) == (cfg2 != nil)
+}
+
+// storePending stores a pending connector with settings and returns the store,
+// the instance and the record as v0.23 decodes it.
+func storePending(ctx context.Context, t *testing.T, settings map[string]string) (*Store, *Instance, v023Record) {
+	t.Helper()
+	db := &inmemory.DB{}
+	store := NewStore(db, log.Nop())
+	inst := &Instance{
+		ID: "c", Type: TypeSource, PipelineID: "p", Plugin: "test-plugin",
+		Config: Config{Name: "c", Settings: settings}, FirstStartPending: true,
+	}
+	if err := store.Set(ctx, "c", inst); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := db.Get(ctx, "connector:instance:c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old v023Record
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	return store, inst, old
+}
+
+// allowlists are operator env.allow settings a malformed reference must fail
+// under: none, and one that allows ordinary variables.
+func allowlists(t *testing.T) []*env.Allowlist {
+	t.Helper()
+	some, err := env.NewAllowlist([]string{"HOME", "PATH", "PGPASSWORD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []*env.Allowlist{nil, some}
+}
+
+// TestStore_FirstStartPending_RoundTrip: a pending connector reads back as
+// pending with no LastActiveConfig, whatever its settings, and the caller's
+// instance is not changed by the store's encoding.
+func TestStore_FirstStartPending_RoundTrip(t *testing.T) {
 	for _, settings := range []map[string]string{{"foo": "bar"}, {}, nil} {
 		is := is.New(t)
 		ctx := context.Background()
-		db := &inmemory.DB{}
-		store := NewStore(db, log.Nop())
-		inst := &Instance{
-			ID: "c", Type: TypeSource, PipelineID: "p", Plugin: "test-plugin",
-			Config: Config{Name: "c", Settings: settings}, FirstStartPending: true,
-		}
-		is.NoErr(store.Set(ctx, "c", inst))
-
-		raw, err := db.Get(ctx, "connector:instance:c")
-		is.NoErr(err)
-		var old v023Record
-		is.NoErr(json.Unmarshal(raw, &old))
-		is.True(!v023SendsEvent(old)) // no "created" from v0.23.0
-
+		store, inst, _ := storePending(ctx, t, settings)
 		got, err := store.Get(ctx, "c")
 		is.NoErr(err)
 		is.True(got.FirstStartPending)
 		is.Equal(got.LastActiveConfig, Config{})
-		is.Equal(inst.LastActiveConfig, Config{}) // the caller's instance is not changed
+		is.Equal(got.Config.Settings, settings)
+		is.Equal(inst.LastActiveConfig, Config{})
 	}
 }
 
-// TestStore_FirstStartPendingDropped_ReadsAsStarted: an older version that
-// rewrites a pending connector's record drops FirstStartPending and keeps the
-// LastActiveConfig copy. This version then reads a recorded start: the source
-// may have run under the older version, so it never gets "created".
-func TestStore_FirstStartPendingDropped_ReadsAsStarted(t *testing.T) {
+// TestStore_FirstStartPending_OlderVersionRefusesStart: v0.21 to v0.23,
+// starting a pending connector after a downgrade, fail to resolve the stored
+// LastActiveConfig and refuse the start before any "created" (#3816, #3818).
+// They write LastActiveConfig asynchronously, so a "created" from them could
+// be lost by a crash and sent again by this version after the source read.
+func TestStore_FirstStartPending_OlderVersionRefusesStart(t *testing.T) {
+	for _, settings := range []map[string]string{{"foo": "bar"}, {}} {
+		for _, allow := range allowlists(t) {
+			is := is.New(t)
+			_, _, old := storePending(context.Background(), t, settings)
+			event, err := v023Event(allow, old.LastActiveConfig.Settings, old.Config.Settings)
+			is.Equal(event, "")
+			is.Equal(conduiterr.ReasonOf(err), env.CodeEnvRefMalformed.String())
+		}
+	}
+}
+
+// TestStore_FirstStartPending_OlderVersionSkipsDeleted: deleting a pending
+// connector on v0.21 to v0.23 sends no "deleted" and still deletes it. A
+// "deleted" would make a Postgres source drop the slot named in its settings,
+// which, with the default name, can be another connector's slot.
+func TestStore_FirstStartPending_OlderVersionSkipsDeleted(t *testing.T) {
+	for _, allow := range allowlists(t) {
+		is := is.New(t)
+		_, _, old := storePending(context.Background(), t, map[string]string{"foo": "bar"})
+		event, err := v023Event(allow, old.LastActiveConfig.Settings, nil)
+		is.NoErr(err) // the delete goes on
+		is.Equal(event, "")
+	}
+}
+
+// TestStore_FirstStartPending_FlagDroppedByOlderVersion_StillPending: an
+// older version that rewrites a pending connector's record (an update) drops
+// FirstStartPending but keeps the stored LastActiveConfig with the pending
+// key. It cannot have started the connector (the key fails its start), so the
+// connector still reads as pending and its first start here gets "created".
+func TestStore_FirstStartPending_FlagDroppedByOlderVersion_StillPending(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
-	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
-	is.NoErr(db.Set(ctx, "connector:instance:test-connector-id", []byte(
-		`{"ID":"test-connector-id","Type":1,"Config":{"Name":"test-name","Settings":{"foo":"bar"}},`+
-			`"Plugin":"test-plugin","LastActiveConfig":{"Name":"test-name","Settings":{"foo":"bar"}}}`)))
-	stored, err := NewStore(db, log.Nop()).Get(ctx, "test-connector-id")
+	raw, err := json.Marshal(map[string]any{
+		"ID": "c", "Type": TypeSource, "Plugin": "test-plugin",
+		"Config": map[string]any{"Name": "c", "Settings": map[string]string{"foo": "baz"}},
+		"LastActiveConfig": map[string]any{"Name": "c", "Settings": map[string]string{
+			"foo": "bar", FirstStartPendingSettingKey: firstStartPendingSettingValue,
+		}},
+	})
 	is.NoErr(err)
-	is.True(!stored.FirstStartPending)
+	is.NoErr(db.Set(ctx, "connector:instance:c", raw))
+	got, err := NewStore(db, log.Nop()).Get(ctx, "c")
+	is.NoErr(err)
+	is.True(got.FirstStartPending)
+	is.Equal(got.LastActiveConfig, Config{})
+}
 
-	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
-	src.Instance.LastActiveConfig = stored.LastActiveConfig
-	src.Instance.Config = stored.Config
-	track(src.Instance, false)
-	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
-	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
-	expectSourceRun(srcMock)
-	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
-	is.NoErr(src.Open(ctx)) // no lifecycle call expected
-	is.NoErr(src.Teardown(ctx))
+// TestPluginSettings_StripsFirstStartPendingKey: the pending key never
+// reaches a plugin. In lifecycle-event settings (where a pending
+// LastActiveConfig could appear) it is stripped and its malformed reference
+// fails nothing; in the settings a plugin is configured with it is refused.
+func TestPluginSettings_StripsFirstStartPendingKey(t *testing.T) {
+	is := is.New(t)
+	inst := &Instance{ID: "c", Plugin: "test-plugin"}
+	settings := pendingActiveConfig(Config{Settings: map[string]string{"foo": "bar"}}).Settings
+	got, err := inst.pluginSettings(settings, useEvent, nil)
+	is.NoErr(err)
+	is.Equal(got, map[string]string{"foo": "bar"})
+	got, err = inst.pluginSettings(settings, useConfigure, nil)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorReservedSetting.String())
+	is.Equal(got, nil)
+	is.Equal(len(settings), 2) // the input is not changed
 }
 
 // TestSource_Open_PendingWriteFails_StaysPending: when the record of a
@@ -594,4 +687,16 @@ func TestSource_Open_SettingsRemoved_NoDeletedAtStart(t *testing.T) {
 
 	is.NoErr(src.Open(ctx))
 	is.NoErr(src.Teardown(ctx))
+}
+
+// TestCheckReservedSettings_RefusesFirstStartPendingKey: a user cannot set the
+// pending key, at create, update or configure. Set on a started connector it
+// would be stored in LastActiveConfig and read back as pending, and the next
+// start would send "created" again (#3816).
+func TestCheckReservedSettings_RefusesFirstStartPendingKey(t *testing.T) {
+	for _, k := range []string{FirstStartPendingSettingKey, " " + FirstStartPendingSettingKey} {
+		is := is.New(t)
+		err := CheckReservedSettings(map[string]string{"foo": "bar", k: "x"})
+		is.Equal(conduiterr.ReasonOf(err), CodeConnectorReservedSetting.String())
+	}
 }

@@ -46,13 +46,26 @@ const (
 // provisioning, and again at configure for settings stored by an older version.
 var CodeConnectorReservedSetting = conduiterr.Register("connector.reserved_setting", codes.InvalidArgument)
 
+// isReservedSetting reports whether k (compared trimmed, as the connector SDK
+// trims keys) is in the reserved namespace or is FirstStartPendingSettingKey.
+// The pending key lies outside the namespace for older versions' sake (see
+// its doc), but a user who set it would make a started connector read as
+// pending and get "created" again (#3816), so it is refused the same way;
+// and stripReservedSettings removes it from lifecycle-event settings, so the
+// LastActiveConfig of a pending connector never reaches a plugin.
+func isReservedSetting(k string) bool {
+	k = strings.TrimSpace(k)
+	return strings.HasPrefix(k, ReservedSettingPrefix) || k == FirstStartPendingSettingKey
+}
+
 // CheckReservedSettings returns a CodeConnectorReservedSetting error naming
-// every key of settings in the reserved namespace (keys are compared trimmed,
-// as the connector SDK trims them), and nil if there is none.
+// every reserved key of settings (isReservedSetting), and nil if there is
+// none.
 func CheckReservedSettings(settings map[string]string) error {
 	var keys []string
 	for k := range settings {
-		if strings.HasPrefix(strings.TrimSpace(k), ReservedSettingPrefix) {
+		// guard: connector-reserved-setting-refuses-first-start-pending-key tests=^(TestCheckReservedSettings_RefusesFirstStartPendingKey|TestPluginSettings_StripsFirstStartPendingKey)$
+		if isReservedSetting(k) {
 			keys = append(keys, k)
 		}
 	}
@@ -83,7 +96,7 @@ func stripReservedSettings(settings map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(settings))
 	for k, v := range settings {
-		if !strings.HasPrefix(strings.TrimSpace(k), ReservedSettingPrefix) {
+		if !isReservedSetting(k) {
 			out[k] = v
 		}
 	}

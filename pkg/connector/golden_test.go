@@ -285,12 +285,12 @@ func TestStore_PrepareSet_WhitelistCoversAllFields(t *testing.T) {
 				fillNonZero(t, v.Field(i), &seed)
 			}
 			// FirstStartPending is covered both ways: set, it must be
-			// stored, and the store writes LastActiveConfig as a copy of
-			// Config for older versions (Store.encode, #3816); unset, the
-			// distinct LastActiveConfig must be stored as it is.
+			// stored, and the store writes LastActiveConfig as
+			// pendingActiveConfig for older versions (Store.encode, #3816);
+			// unset, the distinct LastActiveConfig must be stored as it is.
 			want.FirstStartPending = tc.pending
 			if tc.pending {
-				want.LastActiveConfig = want.Config
+				want.LastActiveConfig = pendingActiveConfig(want.Config)
 			}
 			switch connType {
 			case TypeSource:

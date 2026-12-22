@@ -50,13 +50,14 @@ import (
 // version send "created" and then lose the record of it (the older version
 // writes LastActiveConfig asynchronously, so a SIGKILL after "created" leaves
 // the record as it was). Store.encode therefore writes a pending connector
-// with LastActiveConfig equal to its Config: an older version compares the
-// two as equal and sends no event at all. An older version drops
-// FirstStartPending whenever it rewrites the record (any API update, any
-// acked record), after which this version reads the copied LastActiveConfig
-// as a recorded start and never sends "created". Neither path can deliver
-// "created" twice; the cost, a source that an older version started never
-// getting "created", is fail closed (TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce).
+// with a LastActiveConfig holding FirstStartPendingSettingKey, whose value
+// v0.21 to v0.23 cannot resolve: they refuse its start before any event and
+// delete it without "deleted" (#3818). An older version that rewrites the
+// record drops FirstStartPending but keeps the key, and Store.decode reads
+// the key as pending too. The cost, a pending source that cannot start on the
+// older version, is fail closed (TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce).
+// Rollback to v0.20 or older is not supported: those versions do not resolve
+// the previous settings of an event.
 
 // CodeConnectorLifecycleProvenanceUnknown is raised when a source that may
 // already have run would get the "created" lifecycle event: it has no stored

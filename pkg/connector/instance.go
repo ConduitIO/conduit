@@ -71,9 +71,9 @@ type Instance struct {
 	// that the connector has never started, so its first start may send
 	// "created". A source with no LastActiveConfig, no position and no
 	// FirstStartPending is refused instead (lifecycle_provenance.go, #3816).
-	// While it is set, the store record carries LastActiveConfig equal to
-	// Config, so an older version that opens the store sends no event
-	// (Store.encode).
+	// While it is set, the store record carries a LastActiveConfig that
+	// v0.21 to v0.23 cannot resolve, so they can neither start the connector
+	// nor send it "deleted" (Store.encode, pendingActiveConfig).
 	FirstStartPending bool `json:",omitempty"`
 
 	// dataMu guards the fields that change after the instance is published and

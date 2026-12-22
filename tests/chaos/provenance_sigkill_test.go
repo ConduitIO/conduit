@@ -110,12 +110,26 @@ func (h *provHarness) startRefused(extra ...string) {
 }
 
 // oldStartKill runs v0.23.0's start decision on the stored source and
-// SIGKILLs it before it writes anything.
-func (h *provHarness) oldStartKill() {
+// SIGKILLs it before it writes anything, if it started at all. It returns
+// whether v0.23.0 refused the start.
+func (h *provHarness) oldStartKill() (refused bool) {
 	h.t.Helper()
 	c := spawnChildWithEnv(h.t, h.env("old-start"))
-	c.waitForMarker(h.t, markerProvReading, 60*time.Second)
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := c.line(markerProvRefused); ok {
+			c.waitExit(h.t, parentWaitExit)
+			return true
+		}
+		if _, ok := c.line(markerProvReading); ok {
+			c.sigkill(h.t)
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	c.sigkill(h.t)
+	h.t.Fatalf("v0.23.0's start neither read nor was refused\n%s", c.diagnostics())
+	return false
 }
 
 func (h *provHarness) wantCreated(want int, when string) {
@@ -212,11 +226,15 @@ func TestUpgrade_DowngradeThenReupgrade_Refused(t *testing.T) {
 // which opens the source (sending "created" if its view of the record says
 // the source never started), reads, and is SIGKILLed before its asynchronous
 // LastActiveConfig write. Back on this version, the source must not get
-// "created" a second time: in total the plugin gets it at most once.
+// "created" a second time: in total the plugin gets it at most once. With the
+// pending key, v0.23.0 refuses the start before any event (#3818).
 func TestUpgrade_DowngradeStartKilledThenReupgrade_CreatedOnce(t *testing.T) {
 	h := newProvHarness(t)
 	h.run("create")
-	h.oldStartKill()
+	if !h.oldStartKill() {
+		t.Error("v0.23.0 started a source this version created and never started; want its start refused (#3818)")
+	}
+	h.wantCreated(0, "after v0.23.0's start")
 	h.startReadKill()
 	h.wantCreated(1, "v0.23.0 start killed, then this version's start")
 	h.startReadKill()

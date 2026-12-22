@@ -27,6 +27,7 @@ import (
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/goccy/go-json"
@@ -226,8 +227,10 @@ func seedOldConnector(ctx context.Context, logger log.CtxLogger, db database.DB,
 // source start (Source.Open: triggerLifecycleEvent(LastActiveConfig.Settings,
 // Config.Settings), with isEqual at pkg/connector/source.go:1475), from the
 // stored record decoded as v0.23.0's Store.decode does (go-json, unknown
-// fields ignored). On "created" the plugin records it; then the
-// source reads and waits to be killed, having written nothing.
+// fields ignored). A previous config it cannot resolve refuses the start
+// (markerProvRefused with the code) before any event. On "created" the plugin
+// records it; then the source reads and waits to be killed, having written
+// nothing.
 func oldBinaryStart(ctx context.Context, db database.DB, logPath string) {
 	raw, err := db.Get(ctx, "connector:instance:"+instanceID)
 	if err != nil {
@@ -241,6 +244,14 @@ func oldBinaryStart(ctx context.Context, db database.DB, logPath string) {
 		provFatal(fmt.Errorf("decode connector record: %w", err))
 	}
 	last, current := rec.LastActiveConfig.Settings, rec.Config.Settings
+	if !v023IsEqual(last, current) && last != nil {
+		// pluginSettings(oldConfig, useEvent) at v0.23.0 source.go:1364:
+		// an unresolvable previous config fails the start before any event.
+		if _, err := env.ResolveSettings(nil, last); err != nil {
+			fmt.Printf("%s %s\n", markerProvRefused, conduiterr.ReasonOf(err))
+			os.Exit(exitOK)
+		}
+	}
 	if !v023IsEqual(last, current) && last == nil && current != nil {
 		if err := appendSynced(logPath, "created\n"); err != nil {
 			provFatal(err)
