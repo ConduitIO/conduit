@@ -256,6 +256,11 @@ type chaosPlugin struct {
 	// 0 or 1 (every other scenario) keeps produceLoop as it was.
 	batchSize int
 
+	// onCreated, if set, runs on every "created" lifecycle event before it
+	// returns (the #3813 case, oncreated_sigkill_test.go, records each one
+	// durably). nil, every other scenario, is a no-op.
+	onCreated func() error
+
 	// stallAcksAfter > 0 makes ackLoop stop receiving acks once that many
 	// positions have been acked, so the engine's delivery blocks in Send and
 	// its ack backlog fills (the byte-bound SIGKILL case, ack_bytecap_sigkill_test.go).
@@ -543,6 +548,11 @@ func (p *chaosPlugin) Teardown(context.Context, pconnector.SourceTeardownRequest
 }
 
 func (p *chaosPlugin) LifecycleOnCreated(context.Context, pconnector.SourceLifecycleOnCreatedRequest) (pconnector.SourceLifecycleOnCreatedResponse, error) {
+	if p.onCreated != nil {
+		if err := p.onCreated(); err != nil {
+			return pconnector.SourceLifecycleOnCreatedResponse{}, err
+		}
+	}
 	return pconnector.SourceLifecycleOnCreatedResponse{}, nil
 }
 

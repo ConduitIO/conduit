@@ -510,6 +510,9 @@ func TestSource_AckBacklogBytesReturnToZero(t *testing.T) {
 		is := is.New(t)
 		persister := newFailingWritePersister("test-connector-id", cerrors.New("store down"))
 		src, srcMock := newTestSourceWithPersister(ctx, t, gomock.NewController(t), persister)
+		// Already ran with this config: Open writes nothing, so the failing
+		// store fails only the Acks below (#3813).
+		src.Instance.LastActiveConfig = src.Instance.Config
 		expectSourceOpen(src, srcMock)
 		srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
 			Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil).AnyTimes()
@@ -957,6 +960,9 @@ func TestSource_AckBacklogBoundedWhilePersistFailsBytes(t *testing.T) {
 	ctx := context.Background()
 	persister := newFailingWritePersister("test-connector-id", cerrors.New("store down"))
 	src, srcMock := newTestSourceWithPersister(ctx, t, gomock.NewController(t), persister)
+	// Already ran with this config: Open writes nothing, so the failing
+	// store fails only the Acks below (#3813).
+	src.Instance.LastActiveConfig = src.Instance.Config
 	src.ackBytesLimit = 600
 	expectSourceOpen(src, srcMock)
 	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).

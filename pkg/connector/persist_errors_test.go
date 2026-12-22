@@ -90,78 +90,11 @@ func TestPersister_BatchErrorCarriesStableCode(t *testing.T) {
 	is.True(cerrors.Is(err, wantErr))
 }
 
-// TestDestination_PersistFailure_NobodyReadingErrs_DoesNotWedgePersister: a
-// destination's Open lifecycle-event persist fails, so its callback gets an
-// error. Nobody reads Errors() (arch-v2 always, v1 once its node loop has
-// ended). The callback must not block forever: Teardown releases it,
-// WaitPendingWrites returns, and Teardown reports the failure.
-func TestDestination_PersistFailure_NobodyReadingErrs_DoesNotWedgePersister(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-
-	wantErr := cerrors.New("injected store failure")
-	persister := newFailingWritePersister("test-destination-id", wantErr)
-	dest, destMock := newTestDestinationWithPersister(ctx, t, ctrl, persister)
-	_ = expectDestinationOpen(dest, destMock)
-	destMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
-		Return(pconnector.DestinationLifecycleOnCreatedResponse{}, nil)
-	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).
-		Return(pconnector.DestinationTeardownResponse{}, nil)
-
-	is.NoErr(dest.Open(ctx)) // registers the lifecycle-event persist
-	is.NoErr(persister.Persist(ctx, &Instance{ID: "other-conn", Type: TypeSource}, 1, func(error) {}))
-	persister.Flush(ctx)
-
-	// Whether the callback reports before or after Teardown reads the pending
-	// error depends on scheduling, so Teardown's return value is not asserted
-	// here. What must hold either way: nothing hangs and the error is kept.
-	done := make(chan error, 1)
-	go func() { done <- dest.Teardown(ctx) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("destination Teardown hung")
-	}
-	// Before the fix: context deadline exceeded, the callback blocked forever
-	// on d.errs and held callbacksDone open.
-	is.NoErr(persister.WaitPendingWritesContext(ctx, 2*time.Second))
-
-	dest.pendingMu.Lock()
-	defer dest.pendingMu.Unlock()
-	is.True(cerrors.Is(dest.pendingPersistErr, wantErr)) // kept (and logged), not lost
-}
-
-// TestDestination_Teardown_ReturnsPersistErrorReportedWhileStopping: a
-// persist failure reported once errs is no longer read is returned by
-// Teardown, not swallowed.
-func TestDestination_Teardown_ReturnsPersistErrorReportedWhileStopping(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	ctrl := gomock.NewController(t)
-
-	persister := newFailingWritePersister("other-conn", cerrors.New("unused"))
-	dest, destMock := newTestDestinationWithPersister(ctx, t, ctrl, persister)
-	_ = expectDestinationOpen(dest, destMock)
-	destMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
-		Return(pconnector.DestinationLifecycleOnCreatedResponse{}, nil)
-	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).
-		Return(pconnector.DestinationTeardownResponse{}, nil)
-	is.NoErr(dest.Open(ctx))
-
-	wantErr := cerrors.New("injected store failure")
-	dest.persistErrs.stop()
-	dest.reportPersistError(wantErr) // must not block: nobody reads errs
-	is.True(cerrors.Is(dest.Teardown(ctx), wantErr))
-}
-
-// TestConnector_OpenFailsAfterLifecyclePersist_DoesNotWedgePersister: Open
-// registers the lifecycle-event persist, then a later step fails. The node
-// never calls Teardown after a failed Open, so if that batch fails the
-// callback must not wait for a reader that will never come.
-func TestConnector_OpenFailsAfterLifecyclePersist_DoesNotWedgePersister(t *testing.T) {
-	openErr := cerrors.New("plugin open failed")
-
+// TestConnector_ActiveConfigPersistFails_DoesNotOpenPluginOrWedgePersister:
+// the lifecycle-event write is synchronous (#3813). When it fails, Open fails
+// with the store's coded error before the plugin is opened, tears the plugin
+// down, and leaves no callback behind that could hold the persister.
+func TestConnector_ActiveConfigPersistFails_DoesNotOpenPluginOrWedgePersister(t *testing.T) {
 	t.Run("source", func(t *testing.T) {
 		is := is.New(t)
 		ctx := context.Background()
@@ -171,10 +104,13 @@ func TestConnector_OpenFailsAfterLifecyclePersist_DoesNotWedgePersister(t *testi
 		srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
 		srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
 			Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
-		srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, openErr)
+		// No Open: the plugin must not be opened without the durable write.
 		srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
 
-		is.True(cerrors.Is(src.Open(ctx), openErr))
+		err := src.Open(ctx)
+		is.True(err != nil)
+		is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+		is.Equal(src.Instance.LastActiveConfig, Config{}) // not claimed in memory
 		is.NoErr(persister.Persist(ctx, &Instance{ID: "other-conn", Type: TypeSource}, 1, func(error) {}))
 		persister.Flush(ctx)
 		is.NoErr(persister.WaitPendingWritesContext(ctx, 2*time.Second))
@@ -189,10 +125,12 @@ func TestConnector_OpenFailsAfterLifecyclePersist_DoesNotWedgePersister(t *testi
 		destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil)
 		destMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
 			Return(pconnector.DestinationLifecycleOnCreatedResponse{}, nil)
-		destMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, openErr)
 		destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
 
-		is.True(cerrors.Is(dest.Open(ctx), openErr))
+		err := dest.Open(ctx)
+		is.True(err != nil)
+		is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+		is.Equal(dest.Instance.LastActiveConfig, Config{})
 		is.NoErr(persister.Persist(ctx, &Instance{ID: "other-conn", Type: TypeSource}, 1, func(error) {}))
 		persister.Flush(ctx)
 		is.NoErr(persister.WaitPendingWritesContext(ctx, 2*time.Second))

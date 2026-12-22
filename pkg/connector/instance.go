@@ -109,6 +109,23 @@ type Instance struct {
 	// A process restart therefore loads the instance without it.
 	deleteHookRan bool
 
+	// activeConfigPersistTimeout overrides DefaultActiveConfigPersistTimeout
+	// for tests; 0 means the default. See persistActiveConfig.
+	activeConfigPersistTimeout time.Duration
+	// activeConfigWrite is closed when the latest LastActiveConfig write
+	// (persistActiveConfig) has ended, whatever its outcome; nil if none was
+	// started. Read and written with the instance's write lock held. See
+	// checkActiveConfigWrite.
+	activeConfigWrite chan struct{}
+	// deleting is set by Close, in the same critical section that checks
+	// activeConfigWrite, and stays set while Service.Delete removes the
+	// record. A start that would write LastActiveConfig refuses while it is
+	// set (checkActiveConfigWrite), so no write can put the record back after
+	// the delete passed its check. Service.Delete clears it when the delete
+	// fails and the connector stays; Service.Restore clears it when a delete
+	// is rolled back. Read and written with the instance's write lock held.
+	deleting bool
+
 	sync.RWMutex
 }
 
@@ -225,12 +242,10 @@ func (i *Instance) newConnector(_ context.Context, dispenserFetcher PluginDispen
 			ackWake: make(chan struct{}),
 		}, nil
 	case TypeDestination:
-		errs := make(chan error)
 		return &Destination{
-			Instance:    i,
-			dispenser:   pluginDispenser,
-			errs:        errs,
-			persistErrs: newPersistErrReporter(errs),
+			Instance:  i,
+			dispenser: pluginDispenser,
+			errs:      make(chan error),
 		}, nil
 	default:
 		return nil, ErrInvalidConnectorType
@@ -270,6 +285,22 @@ func (i *Instance) Close(ctx context.Context, dispenserFetcher PluginDispenserFe
 	// stays nil while Open still sets i.connector. A shortcut keyed on the
 	// settings alone would skip newConnector's ErrConnectorRunning check and
 	// let the caller remove the record from under a live plugin.
+	// Invariant 3 (#3813): a LastActiveConfig write that outlived its Open
+	// would put the record back after the delete removed it. Refused even
+	// with force: force skips the plugin's hook, not the store's consistency.
+	// The check and the deleting mark are one critical section, so no start
+	// can begin a write between them (see checkActiveConfigWrite).
+	i.Lock()
+	pendingErr := i.checkActiveConfigWrite()
+	if pendingErr == nil {
+		i.deleting = true
+	}
+	i.Unlock()
+	// guard: connector-close-refuses-pending-active-config tests=^TestInstance_Close_RefusedWhileActiveConfigWritePending$
+	if pendingErr != nil {
+		return pendingErr
+	}
+
 	i.RLock()
 	neverStarted := i.LastActiveConfig.Settings == nil && i.connector == nil
 	i.RUnlock()

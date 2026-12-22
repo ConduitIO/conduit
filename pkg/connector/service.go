@@ -331,12 +331,21 @@ func (s *Service) Create(
 // Instance.Close marks the instance for that case, so the connector refuses
 // to start from a position the plugin may no longer back (#3137), and the
 // delete can be retried.
-func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher PluginDispenserFetcher) error {
+func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher PluginDispenserFetcher) (err error) {
 	// make sure instance exists
 	instance, err := s.Get(ctx, id)
 	if err != nil {
 		return err
 	}
+	// Close marks the instance as deleting; a delete that fails leaves the
+	// connector in place, so it must be startable again. Only a Close that
+	// set the mark clears it: a refused one may have met another delete's.
+	marked := false
+	defer func() {
+		if err != nil && marked {
+			instance.clearDeleting()
+		}
+	}()
 
 	// Refuse before anything is removed if the plugin's deletion hook could not
 	// run, unless the caller forces it.
@@ -347,8 +356,18 @@ func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher Plugin
 	// Invariant 3: the hook succeeds before the record is removed, never
 	// after. Instance.Close dispenses no plugin for a connector that never
 	// started, so a missing plugin binary cannot make one undeletable.
+	closeErr := instance.Close(ctx, dispenserFetcher)
+	// Invariant 3 (#3813): a refusal for a pending active config write (or a
+	// delete already under way) is returned before the force branch. Force
+	// skips the plugin's hook; it must not remove the record while a write
+	// that would put it back, settings included, is still in flight.
+	// guard: connector-delete-force-does-not-skip-pending-write tests=^TestService_Delete_ForcedWhileActiveConfigWritePending_Refused$
+	if cerrors.Is(closeErr, errActiveConfigBusy) {
+		return closeErr
+	}
+	marked = true
 	// guard: connector-delete-hook-before-record-removal tests=^TestService_Delete_(HookFailureKeepsTheConnector|DispenseFailureKeepsTheConnector|RunningConnectorKeepsTheConnector)$
-	if closeErr := instance.Close(ctx, dispenserFetcher); closeErr != nil {
+	if closeErr != nil {
 		// Invariant 2: force skips the plugin's hook, never the running
 		// check. The stored record is the only handle Conduit has on a live
 		// run, so removing it while the plugin is still streaming loses the
@@ -431,10 +450,13 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	// guard: connector-restore-no-overwrite tests=^TestService_Restore_RefusesToReplace$
 	if found {
 		if current == instance {
+			instance.clearDeleting()
 			return nil
 		}
 		return cerrors.Errorf("can't restore connector %v: a different instance with that ID exists", instance.ID)
 	}
+	// The delete was rolled back: the connector is live again.
+	instance.clearDeleting()
 	measure.ConnectorsGauge.WithValues(strings.ToLower(instance.Type.String())).Inc()
 
 	instance.RLock()
