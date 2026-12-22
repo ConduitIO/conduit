@@ -1,0 +1,35 @@
+# Services for the built-in connector upgrade test of 2026-12-21 (run.sh). Unique project
+# name (upgbi) and ports 56831-56833, so it does not collide with other stacks.
+name: upgbi
+services:
+  pg:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    environment: {POSTGRES_PASSWORD: pw, POSTGRES_DB: src}
+    ports: ["127.0.0.1:56831:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "src"]
+      interval: 2s
+      retries: 30
+  kafka:
+    image: apache/kafka:4.0.0
+    ports: ["127.0.0.1:56832:9094"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXT://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXT://localhost:56832
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  s3:
+    # SeaweedFS as the S3 endpoint (MinIO images were not pullable when this was written).
+    image: chrislusf/seaweedfs:4.17
+    command: ["mini", "-dir=/data"]
+    environment: {AWS_ACCESS_KEY_ID: upgkey, AWS_SECRET_ACCESS_KEY: upgsecret1234}
+    ports: ["127.0.0.1:56833:8333"]
