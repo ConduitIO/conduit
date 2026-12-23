@@ -1,0 +1,28 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  otlp_grpc:
+    endpoint: host.docker.internal:47317
+    tls:
+      insecure: true
+    timeout: 2s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 500ms
+      max_interval: 2s
+      max_elapsed_time: 30s
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_grpc]

@@ -1,0 +1,4 @@
+2026-12-15T21:13:28.625Z	warn	builders/builders.go:40	"otlphttp" alias is deprecated; use "otlp_http" instead	{"otelcol.component.id": "otlphttp", "otelcol.component.kind": "exporter", "otelcol.signal": "logs"}
+2026-12-15T21:13:28.626Z	info	service@v0.167.0/service.go:234	Starting otelcol-contrib...	{"Version": "0.167.0", "NumCPU": 16, "FIPS140": false}
+2026-12-15T21:13:28.627Z	info	otlpreceiver@v1.73.0/otlp.go:150	Starting GRPC server	{"otelcol.component.id": "otlp", "otelcol.component.kind": "receiver", "endpoint": "[::]:4317"}
+2026-12-15T21:13:29.627Z	error	internal/queue_sender.go:57	Exporting failed. Dropping data.	{"otelcol.component.id": "otlphttp", "otelcol.component.kind": "exporter", "otelcol.signal": "logs", "error": "not retryable error: Permanent error: rpc error: code = Unknown desc = error exporting items, request to http://host.docker.internal:47318/v1/logs responded with HTTP Status Code 413, Message=, Details=[]", "dropped_items": 10}

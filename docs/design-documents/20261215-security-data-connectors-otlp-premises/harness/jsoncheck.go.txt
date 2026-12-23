@@ -1,0 +1,28 @@
+// jsoncheck shows what OTLP/JSON (pdata) does with an invalid UTF-8 string
+// and with int64 values above 2^53.
+package main
+
+import (
+	"fmt"
+
+	"go.opentelemetry.io/collector/pdata/plog"
+)
+
+func main() {
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.Attributes().PutStr("raw", "\xff\xfe ok")
+	lr.Attributes().PutInt("big", 9007199254740993)
+	lr.Attributes().PutEmptyBytes("bin").FromRaw([]byte{0, 0xff})
+	lr.Attributes().PutDouble("d", 1)
+	b, err := (&plog.JSONMarshaler{}).MarshalLogs(ld)
+	fmt.Printf("json: %s\nerr: %v\n", b, err)
+	back, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(b)
+	if err == nil {
+		a := back.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes()
+		raw, _ := a.Get("raw")
+		big, _ := a.Get("big")
+		d, _ := a.Get("d")
+		fmt.Printf("round trip: raw=%x big=%d d type=%s\n", raw.Str(), big.Int(), d.Type())
+	}
+}
