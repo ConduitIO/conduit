@@ -1345,11 +1345,14 @@ func (s *Source) run(ctx context.Context) error {
 // open the plugin (see lifecycle_config.go, #3813, and
 // lifecycle_provenance.go, #3816).
 //
-// Every start that finds LastActiveConfig different from the config records
-// it, whether the plugin implemented the event or answered Unimplemented, and
-// a first start with no settings records an empty settings map. So once a
-// source has started, a later plugin that implements the events gets
-// "updated" or nothing, never "created".
+// A first start records the config whether the plugin implemented "created"
+// or answered Unimplemented, and a first start with no settings records an
+// empty settings map. So once a source has started, a later plugin that
+// implements the events gets "updated" or nothing, never "created". A later
+// start with a changed config records it only when the plugin acknowledged
+// "updated": after an Unimplemented answer the old LastActiveConfig stays, so
+// a plugin that implements the events later still gets "updated" from the
+// config it last acknowledged (#3832).
 //
 // A source with no LastActiveConfig is decided from its stored state:
 //
@@ -1406,20 +1409,37 @@ func (s *Source) activateConfig(ctx context.Context) error {
 		}
 	}
 
-	_, err := s.triggerLifecycleEvent(ctx, last, current)
+	delivered, err := s.triggerLifecycleEvent(ctx, last, current)
 	if err != nil {
 		return err
 	}
 	if s.isEqual(last, current) && last != nil {
 		return nil // started before with this config: nothing to record
 	}
+	// Invariant 3 (#3832): a config change the plugin did not acknowledge is
+	// not recorded. With a LastActiveConfig and a different config the event
+	// is "updated" (eventSettings never returns nil here), so not delivered
+	// means the plugin answered Unimplemented. Recording the new config would
+	// hide the change for good: a later plugin that implements the events
+	// would compare the new config with itself and never get "updated A to
+	// B", so its cleanup of what A held (a slot, a publication) never runs.
+	// Keeping A costs a plugin that never implements the events one more
+	// Unimplemented "updated" per start, nothing else.
+	// guard: connector-source-unimplemented-update-keeps-active-config tests=^TestSource_Open_UnimplementedUpdate_KeepsActiveConfig$
+	if !delivered && last != nil {
+		s.Instance.logger.Info(ctx).
+			Msg("source connector plugin does not implement lifecycle events; keeping the last active config, " +
+				"so the plugin gets the \"updated\" lifecycle event once it implements them")
+		return nil
+	}
 	// Invariant 3 (#3813, #3816): the start is durable before the plugin
-	// opens, whether the plugin got the event or answered Unimplemented
-	// (triggerLifecycleEvent then returns no error and false), and with no
-	// settings at all (recorded as an empty map). A crash after this point
-	// cannot deliver "created" again; a crash before it repeats it before
-	// anything was read. Not recording an Unimplemented start made a later
-	// plugin upgrade get "created" after the source had run (#3816).
+	// opens, whether the plugin got the event or answered Unimplemented to
+	// "created" (triggerLifecycleEvent then returns no error and false), and
+	// with no settings at all (recorded as an empty map). A crash after this
+	// point cannot deliver "created" again; a crash before it repeats it
+	// before anything was read. Not recording an Unimplemented first start
+	// made a later plugin upgrade get "created" after the source had run
+	// (#3816).
 	// guard: connector-source-lifecycle-config-durable-before-open tests=^TestSource_Open_(ActiveConfigDurableBeforePluginOpen|UnimplementedLifecycle_RecordsStart)$
 	err = s.Instance.persistActiveConfig(ctx)
 	return err

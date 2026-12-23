@@ -29,6 +29,7 @@ connector-destination-delete-hook-marks-instance
 connector-destination-integer-refusal-coded
 connector-destination-lifecycle-config-durable-before-open
 connector-destination-refuses-pending-active-config
+connector-destination-unimplemented-update-keeps-active-config
 connector-fatal-code-classified
 connector-forget-no-store-write-in-txn
 connector-instance-prepareset-lock
@@ -60,6 +61,7 @@ connector-source-lifecycle-unknown-state-fails-closed
 connector-source-open-refuses-unknown-state
 connector-source-provenance-unknown-refuses
 connector-source-refuses-pending-active-config
+connector-source-unimplemented-update-keeps-active-config
 connector-store-pending-start-hides-created-from-older-versions
 connector-store-pending-start-reads-unstarted
 connector-update-rollback-restore-config

@@ -35,7 +35,8 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// Tests for #3816: every start is recorded, whatever the plugin answers, and
+// Tests for #3816: every start is recorded, except a config change the plugin
+// answers with Unimplemented (#3832), and
 // a source that this version did not create, with no position and no
 // recorded start, is refused instead of getting "created".
 
@@ -93,30 +94,296 @@ func TestSource_Open_UnimplementedLifecycle_RecordsStart(t *testing.T) {
 	is.NoErr(conn.(*Source).Teardown(ctx))
 }
 
-// TestSource_Open_UnimplementedUpdate_RecordsConfig: an Unimplemented
-// "updated" records the new config too, so a later plugin gets no stale
-// "updated" for a change it already started with.
-func TestSource_Open_UnimplementedUpdate_RecordsConfig(t *testing.T) {
+// TestSource_Open_UnimplementedUpdate_KeepsActiveConfig (#3832): a config
+// change the plugin answers with Unimplemented is not recorded. The source
+// still opens, with the new config, and the store keeps the config the plugin
+// last acknowledged, so a plugin that implements the events later gets
+// "updated" for the change. On main (#3818) the new config was recorded.
+func TestSource_Open_UnimplementedUpdate_KeepsActiveConfig(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	db := &inmemory.DB{}
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
-	src.Instance.LastActiveConfig = Config{Name: "test-name", Settings: map[string]string{"foo": "old"}}
+	old := Config{Name: "test-name", Settings: map[string]string{"foo": "old"}}
+	src.Instance.LastActiveConfig = old
+	is.NoErr(NewStore(db, log.Nop()).Set(ctx, src.Instance.ID, src.Instance))
 
 	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
-	srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), gomock.Any()).
-		Return(pconnector.SourceLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
-	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
-			is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
-			return pconnector.SourceOpenResponse{}, nil
-		})
+	srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.SourceLifecycleOnUpdatedRequest{
+		ConfigBefore: map[string]string{"foo": "old"},
+		ConfigAfter:  map[string]string{"foo": "bar"},
+	}).Return(pconnector.SourceLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
 	expectSourceRun(srcMock)
 	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
 
 	is.NoErr(src.Open(ctx))
 	is.NoErr(src.Teardown(ctx))
+	src.Instance.persister.Flush(ctx)
+
+	is.Equal(src.Instance.LastActiveConfig, old)                            // memory keeps it
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), old)          // and so does the store
+	is.Equal(src.Instance.Config.Settings, map[string]string{"foo": "bar"}) // the config itself is untouched
+}
+
+// TestDestination_Open_UnimplementedUpdate_KeepsActiveConfig is the
+// destination twin of TestSource_Open_UnimplementedUpdate_KeepsActiveConfig.
+func TestDestination_Open_UnimplementedUpdate_KeepsActiveConfig(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	dest, destMock := newTestDestinationWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	old := Config{Name: "test-name", Settings: map[string]string{"foo": "old"}}
+	dest.Instance.LastActiveConfig = old
+	is.NoErr(NewStore(db, log.Nop()).Set(ctx, dest.Instance.ID, dest.Instance))
+
+	destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil)
+	destMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.DestinationLifecycleOnUpdatedRequest{
+		ConfigBefore: map[string]string{"foo": "old"},
+		ConfigAfter:  map[string]string{"foo": "bar"},
+	}).Return(pconnector.DestinationLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
+	destMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, nil)
+	expectDestinationRun(destMock)
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
+
+	is.NoErr(dest.Open(ctx))
+	is.NoErr(dest.Teardown(ctx))
+	dest.Instance.persister.Flush(ctx)
+
+	is.Equal(dest.Instance.LastActiveConfig, old)
+	is.Equal(storedActiveConfig(ctx, t, db, dest.Instance.ID), old)
+}
+
+// restartSource loads connector id from db as a restarted process would,
+// applies change (an API update made while it was stopped) and stores it, and
+// returns its source with a fresh plugin mock (the plugin version this start
+// runs).
+func restartSource(ctx context.Context, t *testing.T, ctrl *gomock.Controller, db database.DB, id string, change func(*Instance)) (*Source, *mock.SourcePlugin) {
+	t.Helper()
+	is := is.New(t)
+	store := NewStore(db, log.Nop())
+	inst, err := store.Get(ctx, id)
+	is.NoErr(err)
+	if change != nil {
+		change(inst)
+		is.NoErr(store.Set(ctx, id, inst))
+	}
+	inst.Init(log.Nop(), newLifecycleTestPersister(db))
+	srcMock := mock.NewSourcePlugin(ctrl)
+	dispenser := mock.NewDispenser(ctrl)
+	dispenser.EXPECT().DispenseSource().Return(srcMock, nil).AnyTimes()
+	conn, err := inst.Connector(ctx, fakePluginFetcher{inst.Plugin: dispenser})
+	is.NoErr(err)
+	return conn.(*Source), srcMock
+}
+
+// restartDestination is restartSource for a destination.
+func restartDestination(ctx context.Context, t *testing.T, ctrl *gomock.Controller, db database.DB, id string, change func(*Instance)) (*Destination, *mock.DestinationPlugin) {
+	t.Helper()
+	is := is.New(t)
+	store := NewStore(db, log.Nop())
+	inst, err := store.Get(ctx, id)
+	is.NoErr(err)
+	if change != nil {
+		change(inst)
+		is.NoErr(store.Set(ctx, id, inst))
+	}
+	inst.Init(log.Nop(), newLifecycleTestPersister(db))
+	destMock := mock.NewDestinationPlugin(ctrl)
+	dispenser := mock.NewDispenser(ctrl)
+	dispenser.EXPECT().DispenseDestination().Return(destMock, nil).AnyTimes()
+	conn, err := inst.Connector(ctx, fakePluginFetcher{inst.Plugin: dispenser})
+	is.NoErr(err)
+	return conn.(*Destination), destMock
+}
+
+// expectDestinationRun expects the stream setup that follows a successful
+// destination plugin Open.
+func expectDestinationRun(destMock *mock.DestinationPlugin) {
+	stream := &builtin.InMemoryDestinationRunStream{}
+	destMock.EXPECT().NewStream().Return(stream)
+	destMock.EXPECT().Run(gomock.Any(), stream).DoAndReturn(func(ctx context.Context, _ pconnector.DestinationRunStream) error {
+		stream.Init(ctx)
+		return nil
+	})
+}
+
+// TestSource_DowngradeChangeUpgrade_GetsUpdated is the sequence in #3832: a
+// source starts with config A on a plugin with lifecycle events, the plugin
+// is downgraded to one without them, the config changes to B, and the plugin
+// is upgraded again. The upgraded plugin gets "updated A to B" before it
+// opens. On main the downgraded start recorded B, so the upgraded plugin got
+// no event and never learned of the change.
+func TestSource_DowngradeChangeUpgrade_GetsUpdated(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	a := map[string]string{"slot": "a"}
+	b := map[string]string{"slot": "b"}
+
+	// 1. First start, lifecycle plugin: "created" A, A recorded.
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	src.Instance.Config.Settings = a
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), pconnector.SourceLifecycleOnCreatedRequest{Config: a}).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID).Settings, a)
+
+	// 2. Plugin downgraded, config changed to B: "updated" answered
+	// Unimplemented. The source opens with B; A stays recorded.
+	src, srcMock = restartSource(ctx, t, ctrl, db, src.Instance.ID, func(inst *Instance) { inst.Config.Settings = b })
+	srcMock.EXPECT().Configure(gomock.Any(), pconnector.SourceConfigureRequest{Config: b}).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+	src.Instance.persister.Flush(ctx)
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID).Settings, a)
+
+	// 3. Plugin upgraded: it gets "updated A to B" before it opens, and B is
+	// recorded before Open.
+	src, srcMock = restartSource(ctx, t, ctrl, db, src.Instance.ID, nil)
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	updated := srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.SourceLifecycleOnUpdatedRequest{
+		ConfigBefore: a,
+		ConfigAfter:  b,
+	}).Return(pconnector.SourceLifecycleOnUpdatedResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+			is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID).Settings, b) // recorded before Open
+			return pconnector.SourceOpenResponse{}, nil
+		}).After(updated.Call)
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+
+	// 4. Next start: nothing owed, no event (the mock fails on any lifecycle
+	// call).
+	src, srcMock = restartSource(ctx, t, ctrl, db, src.Instance.ID, nil)
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestDestination_DowngradeChangeUpgrade_GetsUpdated is the destination twin
+// of TestSource_DowngradeChangeUpgrade_GetsUpdated.
+func TestDestination_DowngradeChangeUpgrade_GetsUpdated(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	a := map[string]string{"table": "a"}
+	b := map[string]string{"table": "b"}
+
+	dest, destMock := newTestDestinationWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	dest.Instance.Config.Settings = a
+	destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil)
+	destMock.EXPECT().LifecycleOnCreated(gomock.Any(), pconnector.DestinationLifecycleOnCreatedRequest{Config: a}).
+		Return(pconnector.DestinationLifecycleOnCreatedResponse{}, nil)
+	destMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, nil)
+	expectDestinationRun(destMock)
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
+	is.NoErr(dest.Open(ctx))
+	is.NoErr(dest.Teardown(ctx))
+	is.Equal(storedActiveConfig(ctx, t, db, dest.Instance.ID).Settings, a)
+
+	dest, destMock = restartDestination(ctx, t, ctrl, db, dest.Instance.ID, func(inst *Instance) { inst.Config.Settings = b })
+	destMock.EXPECT().Configure(gomock.Any(), pconnector.DestinationConfigureRequest{Config: b}).Return(pconnector.DestinationConfigureResponse{}, nil)
+	destMock.EXPECT().LifecycleOnUpdated(gomock.Any(), gomock.Any()).
+		Return(pconnector.DestinationLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
+	destMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, nil)
+	expectDestinationRun(destMock)
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
+	is.NoErr(dest.Open(ctx))
+	is.NoErr(dest.Teardown(ctx))
+	dest.Instance.persister.Flush(ctx)
+	is.Equal(storedActiveConfig(ctx, t, db, dest.Instance.ID).Settings, a)
+
+	dest, destMock = restartDestination(ctx, t, ctrl, db, dest.Instance.ID, nil)
+	destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil)
+	updated := destMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.DestinationLifecycleOnUpdatedRequest{
+		ConfigBefore: a,
+		ConfigAfter:  b,
+	}).Return(pconnector.DestinationLifecycleOnUpdatedResponse{}, nil)
+	destMock.EXPECT().Open(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, pconnector.DestinationOpenRequest) (pconnector.DestinationOpenResponse, error) {
+			is.Equal(storedActiveConfig(ctx, t, db, dest.Instance.ID).Settings, b)
+			return pconnector.DestinationOpenResponse{}, nil
+		}).After(updated.Call)
+	expectDestinationRun(destMock)
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
+	is.NoErr(dest.Open(ctx))
+	is.NoErr(dest.Teardown(ctx))
+}
+
+// TestSource_NeverLifecyclePlugin_ChangedConfig_StartsEveryTime: the cost of
+// keeping the old LastActiveConfig (#3832) for a plugin that never implements
+// lifecycle events is one Unimplemented "updated" per start. It is not
+// refused, not stuck behind a pending write, still opens with the current
+// config every time, and can still be deleted (its "deleted" is answered
+// Unimplemented too).
+func TestSource_NeverLifecyclePlugin_ChangedConfig_StartsEveryTime(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	a := map[string]string{"foo": "a"}
+	b := map[string]string{"foo": "b"}
+
+	// First start: "created" answered Unimplemented, A recorded (#3816).
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	src.Instance.Config.Settings = a
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, pconnector.ErrUnimplemented)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID).Settings, a)
+
+	// The config changes to B; three restarts, each in a new process.
+	change := func(inst *Instance) { inst.Config.Settings = b }
+	for i := 0; i < 3; i++ {
+		src, srcMock = restartSource(ctx, t, ctrl, db, src.Instance.ID, change)
+		change = nil
+		srcMock.EXPECT().Configure(gomock.Any(), pconnector.SourceConfigureRequest{Config: b}).Return(pconnector.SourceConfigureResponse{}, nil)
+		srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.SourceLifecycleOnUpdatedRequest{
+			ConfigBefore: a,
+			ConfigAfter:  b,
+		}).Return(pconnector.SourceLifecycleOnUpdatedResponse{}, pconnector.ErrUnimplemented)
+		srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+		expectSourceRun(srcMock)
+		srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+		is.NoErr(src.Open(ctx))
+		is.NoErr(src.Teardown(ctx))
+		is.NoErr(src.Instance.checkActiveConfigWrite()) // no write left pending
+		src.Instance.persister.Flush(ctx)
+		is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID).Settings, a)
+	}
+
+	// Delete: "deleted" with the recorded config, answered Unimplemented.
+	srcMock.EXPECT().LifecycleOnDeleted(gomock.Any(), pconnector.SourceLifecycleOnDeletedRequest{Config: a}).
+		Return(pconnector.SourceLifecycleOnDeletedResponse{}, pconnector.ErrUnimplemented)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+	is.NoErr(src.OnDelete(ctx))
+	is.True(!src.Instance.deleteHookRan)
 }
 
 // TestDestination_Open_UnimplementedLifecycle_RecordsStart is the destination

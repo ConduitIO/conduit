@@ -16,7 +16,8 @@ A source plugin gets the "created" lifecycle event on its first start, and conne
 Kinesis source with `startFromLatest: true` starts at the tip of the stream, a Vitess source without a snapshot starts
 from the present. On any later start, "created" makes them skip records.
 
-From this version on, Conduit records every source start before the plugin opens, and marks every connector it
+From this version on, Conduit records every source start before the plugin opens (except a config change the plugin
+answers with `Unimplemented`), and marks every connector it
 creates as not started yet. This source was not created by this version (it was created by an older one, before the
 upgrade or during a downgrade), and it has no stored position and no recorded start. Either it never started, or an
 older Conduit started it without recording it (an older version without lifecycle events, or a plugin that answered
