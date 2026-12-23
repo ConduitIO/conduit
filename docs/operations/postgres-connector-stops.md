@@ -1,10 +1,13 @@
-# Postgres connector stops added in v0.24.0 (connector v0.26.0 to v0.28.4)
+# Postgres connector stops added in v0.24.0 (connector v0.26.0 to v0.28.5)
 
-Conduit v0.24.0 bundles the Postgres connector v0.28.4. v0.23.0 bundled v0.26.0. The newer connector has nine error
-codes that v0.26.0 never returned. The list comes from the `ErrorCode*` constants in the non-test Go files at both tags.
-Each code stops a pipeline that v0.23.0 would have kept running. Every one is fail-closed: continuing would drop a
-record, apply it to the wrong row or change a value. This page gives symptom, diagnosis and remediation for each code.
-The connector's README (v0.28.4) has the full SQL; the sections below link to it.
+Conduit v0.24.0 bundles the Postgres connector v0.28.5. v0.23.0 bundled v0.26.0. The newer connector has fourteen
+error codes that v0.26.0 never returned: nine from v0.28.4 and five from v0.28.5. The list comes from the `ErrorCode*`
+constants in the non-test Go files at the three tags. Each code stops a pipeline that v0.23.0 would have kept running.
+Every one is fail-closed: continuing would drop a record, apply it to the wrong row, change a value, or consume or
+destroy another source's replication slot. This page gives symptom, diagnosis and remediation for each code. The
+connector's README (v0.28.5) and its
+[v0.28.5 release notes](https://github.com/ConduitIO/conduit-connector-postgres/blob/v0.28.5/docs/releases/v0.28.5.md)
+have the full SQL; the sections below link to them.
 
 | Code | Side | Stops |
 | --- | --- | --- |
@@ -17,6 +20,16 @@ The connector's README (v0.28.4) has the full SQL; the sections below link to it
 | [`postgres.destination.old_key_type_mismatch`](#postgresdestinationold_key_invalid-old_key_mismatch-old_key_type_mismatch) | destination | the record (nack) |
 | [`postgres.destination.numeric_column_type`](#postgresdestinationnumeric_column_type) | destination | the batch (nack) |
 | [`postgres.destination.drift_marker_modified`](#postgresdestinationdrift_marker_modified) | destination | the batch (nack) |
+| [`postgres.source.slot_owned_elsewhere`](#postgressourceslot_owned_elsewhere) | source | at start until the slot is the source's own (v0.28.5) |
+| [`postgres.source.start_position_lost`](#postgressourcestart_position_lost) | source | at every start; recreate the connector (v0.28.5) |
+| [`postgres.source.publication_mismatch`](#postgressourcepublication_mismatch-publication_filtered) | source | at start until the publication is fixed (v0.28.5) |
+| [`postgres.source.publication_filtered`](#postgressourcepublication_mismatch-publication_filtered) | source | at start until the filter is removed or accepted (v0.28.5) |
+| [`postgres.source.slot_lost`](#postgressourceslot_lost) | source | the run; the next start is refused (v0.28.5) |
+
+v0.28.5 also stops in more places with two codes v0.28.4 already had: `postgres.source.slot_replaced` (the slot was
+dropped and created again under the same name, at start or while the source streams) and
+`postgres.source.slot_identity_check_failed` (the first start on v0.28.5 can time out reading a slot's retained WAL; see
+[below](#postgressourceslot_identity_check_failed-on-the-first-start-after-the-upgrade)).
 
 ## How these stops show up
 
@@ -33,6 +46,13 @@ The connector's README (v0.28.4) has the full SQL; the sections below link to it
 - **The slot holds WAL.** While a source stops at a change, the replication slot does not advance. Postgres keeps
   all WAL from the slot's `restart_lsn` on, and the source database's disk use grows until an operator acts. This
   holds for every source code above, and it is the consequence to alert on.
+- **Rolling back is not a fix.** Going back to v0.23.0, or to a build with Postgres connector v0.28.4, brings back
+  [`#557`](https://github.com/ConduitIO/conduit-connector-postgres/issues/557) (a second source on a slot takes it
+  over, and deleting a source can drop another source's slot) and
+  [`#511`](https://github.com/ConduitIO/conduit-connector-postgres/issues/511) (a table in `tables` that the
+  publication does not publish reads nothing, with no error). A source refused with `start_position_lost` after its
+  slot was really lost is started by the older connector on a new slot at the current WAL, and the changes in between
+  are skipped with no error. Follow the entry for the code below instead.
 
 ### Watching slot WAL retention
 
@@ -229,3 +249,136 @@ payload to it. Skipping the marker would drop what the processor produced. Writi
 Give the processor a condition that skips markers:
 `condition: '{{ ne (index .Metadata "postgres.schema.drift") "true" }}'`. If the marker was meant to become a row, fix
 the processor.
+
+## `postgres.source.slot_owned_elsewhere`
+
+### Symptom
+
+A source without a saved position, or one whose `logrepl.slotName` was changed, stays `recovering`. The error names
+the slot and the reason.
+
+### Diagnosis
+
+The source has no saved position and its slot exists but carries no owner tag of its own: another connection streams
+from it, another source owns it, it was created by hand or by a connector before v0.28.5 that has not run since, it is
+in another database, or the server cannot carry owner tags (Postgres 13, a standby). After the upgrade, the usual
+causes are a pipeline that had not acknowledged a record yet (its slot was created by v0.26.0 or v0.28.4, with no owner
+mark), and a second source on the same database with the default slot name `conduitslot`. A source with a saved
+position gets it only if its slot carries another connector's mark.
+
+```sql
+SELECT slot_name, database, active, active_pid FROM pg_replication_slots WHERE slot_type = 'logical';
+```
+
+### Remediation
+
+- Two sources on one slot: give the refused one its own `logrepl.slotName` and `logrepl.publicationName`.
+- A pipeline upgraded before its first acknowledgement, whose slot nothing else uses: start it once with
+  `logrepl.allowSlotTakeover: true` (logged as `postgres.source.slot_takeover_accepted`), then remove the setting. Do
+  not drop the slot instead: the next start would be refused with `postgres.source.start_position_lost`.
+- A slot left over from a deleted connector: drop it, `SELECT pg_drop_replication_slot('<slot>')`.
+
+Taking over a slot another source or client still uses is data loss for that one: it loses the changes this source
+consumes.
+
+## `postgres.source.start_position_lost`
+
+### Symptom
+
+A source with no saved position stays `recovering` on every start. Nothing is delivered.
+
+### Diagnosis
+
+The source creates its slot only on the start Conduit announces as the connector's first (the "created" lifecycle
+event, delivered once). Any other start with no position whose slot does not exist is refused, because the changes the
+earlier run read but never got acknowledged, and every change made while no slot existed, would be skipped. Two cases:
+
+- **The first start failed before it created the slot** (a connection error, `publication_mismatch`, a refused
+  setting). Conduit recorded that start, so the retry gets no "created", also after the cause is fixed. Nothing was
+  read. Look in the server log for the first start's error.
+- **The slot was dropped after a start that created it, before the first acknowledgement.** Changes may be missing.
+
+### Remediation
+
+Delete the connector (or the pipeline) and create it again; its first start then gets "created". In the second case,
+re-snapshot (`snapshotMode: initial`, the default), and check the destination for rows deleted while the slot was
+missing: a snapshot does not bring their deletes. The structural fix, creating the slot on "created" so a failed first
+start can be retried, is tracked in
+[`conduit-connector-postgres#560`](https://github.com/ConduitIO/conduit-connector-postgres/issues/560).
+
+## `postgres.source.publication_mismatch`, `publication_filtered`
+
+### Symptom
+
+A source stays `recovering` at start; the error names the publication and the tables or operations it misses, or the
+tables it filters. This includes pipelines that resume from a saved position.
+
+### Diagnosis
+
+`publication_mismatch`: the publication named by `logrepl.publicationName` exists, but does not publish every
+configured table, or does not publish INSERT, UPDATE and DELETE. Before v0.28.5 the source started and read nothing of
+the missing tables
+([`conduit-connector-postgres#511`](https://github.com/ConduitIO/conduit-connector-postgres/issues/511)). The usual
+trigger is a table added to `tables` without adding it to the publication. `publication_filtered`: the publication
+carries a row filter (`FOR TABLE t WHERE ...`) or a column list (`FOR TABLE t (a, b)`) on a configured table, or on a
+partition or partition root of one (Postgres 15 and later), so Postgres leaves out rows or columns before the source
+sees them.
+
+```sql
+SELECT * FROM pg_publication_tables WHERE pubname = '<publication>';
+SELECT pubinsert, pubupdate, pubdelete FROM pg_publication WHERE pubname = '<publication>';
+```
+
+### Remediation
+
+`ALTER PUBLICATION <name> ADD TABLE <table>`, or `ALTER PUBLICATION <name> SET (publish = 'insert, update, delete')`.
+For filters on purpose, set `logrepl.allowPublicationFilters: true`; every start then logs
+`postgres.source.publication_filters_accepted`. The changes the source missed before the fix are not in the slot:
+re-snapshot the affected tables if the destination needs them. On a new source refused at its first start, recreate it
+after the fix (see `start_position_lost` above).
+
+## `postgres.source.slot_lost`
+
+### Symptom
+
+A running source stops; the error names the slot. Before v0.28.5 it stopped with the server's
+`terminating connection due to administrator command`.
+
+### Diagnosis
+
+The slot was dropped while the source streamed from it, or during the snapshot, by hand or by another source's delete
+on an earlier connector version. The changes the slot held that were not delivered are gone. A slot dropped and created
+again under the same name stops the source with `postgres.source.slot_replaced` instead.
+
+### Remediation
+
+The next start is refused too: the source does not resume over the missing changes. Find what dropped the slot, then
+re-snapshot: recreate the connector, with a slot name nothing else uses.
+
+## `postgres.source.slot_identity_check_failed` on the first start after the upgrade
+
+### Symptom
+
+The first start on v0.24.0 of a source whose slot retains a lot of WAL is refused; the message says the check timed
+out reading the retained WAL.
+
+### Diagnosis
+
+A slot last used by v0.28.4 or earlier carries no owner mark, so the first v0.28.5 start reads all the WAL it retains,
+bounded by `logrepl.slotIdentity.checkTimeout` (default `10m`). Measured on Postgres 17.5: about 1 GB in 15 seconds.
+Use the query under [Watching slot WAL retention](#watching-slot-wal-retention) to see how much each slot retains.
+
+### Remediation
+
+Raise `logrepl.slotIdentity.checkTimeout` for that start (for example `1h`) and set it back once the source runs. The
+run marks the slot, and later starts stop at the mark.
+
+## Deleting a source keeps a slot or publication
+
+Not a stop, but it holds WAL. From v0.28.5 a delete drops the slot only if its last owner tag is the deleted
+connector's, never terminates the connection streaming from a slot (a slot still in use after 10 seconds is kept), and
+drops the publication only if the connector created it and no logical replication slot remains in the database. A
+slot last used by an earlier connector version, and any slot on Postgres 13 or a standby, is kept. Each kept one is
+logged as `postgres.cleanup.slot_kept` or `postgres.cleanup.publication_kept`, with the reason and the statement that
+drops it. The delete succeeds. After deleting a source, look for these warnings in the server log and drop the slot
+once nothing uses it; until then, it shows up in [Watching slot WAL retention](#watching-slot-wal-retention).
