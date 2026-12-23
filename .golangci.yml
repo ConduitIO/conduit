@@ -307,14 +307,18 @@ linters:
         # `chan error` whose value is discarded (`<-done`, `case <-errC:`). It
         # has no setting to turn that off, and the only spelling it accepts
         # without a named variable, `_ = <-done`, is rejected by staticcheck
-        # S1005. The 29 sites it found on adoption are all synchronisation
+        # S1005. The 29 test sites it found on adoption are all synchronisation
         # waits (wait for a goroutine to exit, or for a call to unblock) whose
-        # error is deliberately not the point. Both conditions must hold: the
+        # error is deliberately not the point. The rule covers test files only:
+        # outside tests a discarded error must be marked with //nolint:errcheck
+        # and a reason, so a real dropped error in engine code stays visible
+        # (#3836 was found that way). All conditions must hold: the
         # text alone also matches an unchecked call through a function value
         # (`defer closeSvc()`), which errcheck reported before this version and
         # must keep reporting, so the line must also hold a receive operator.
         # Named calls read "Error return value of `f` is not checked" and are
         # untouched.
+        path: '_test\.go$'
         text: '^Error return value is not checked$'
         source: '<-'
 formatters:
