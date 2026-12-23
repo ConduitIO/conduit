@@ -17,9 +17,9 @@ const _ParentType_name = "ConnectorPipeline"
 var _ParentType_index = [...]uint8{0, 9, 17}
 
 func (i ParentType) String() string {
-	idx := int(i) - 1
-	if i < 1 || idx >= len(_ParentType_index)-1 {
+	if i < 1 || i > 2 {
 		return "ParentType(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 1
 	return _ParentType_name[_ParentType_index[idx]:_ParentType_index[idx+1]]
 }

@@ -611,7 +611,7 @@ func (e *Engine) Run(ctx context.Context) (*Handle, error) {
 			// shutdown), exactly what Handle.Stop would do, since no Handle
 			// is being returned for the caller to Stop later.
 			cancel()
-			<-done
+			<-done //nolint:errcheck // the drain error is dropped here; fix tracked in #3836
 			wrapped := cerrors.Errorf("conduit: pipeline provisioning failed for pipelines dir %q: %w", e.cfg.Pipelines.Path, provErr)
 			return nil, conduiterr.Wrap(conduiterr.CodeInvalidArgument, wrapped.Error(), wrapped)
 		}

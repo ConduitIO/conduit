@@ -81,19 +81,19 @@ func Registry() *smt.Registry {
 func Aliased(transforms, predicates map[string]string) *smt.Registry {
 	full := Registry()
 	out := &smt.Registry{Transforms: map[string]smt.Translator{}, Predicates: map[string]smt.PredicateTranslator{}}
-	for real, fixture := range transforms {
+	for name, fixture := range transforms {
 		tr, ok := full.Transforms[fixture]
 		if !ok {
 			panic("smttest: no fixture transform " + fixture)
 		}
-		out.Transforms[real] = tr
+		out.Transforms[name] = tr
 	}
-	for real, fixture := range predicates {
+	for name, fixture := range predicates {
 		tr, ok := full.Predicates[fixture]
 		if !ok {
 			panic("smttest: no fixture predicate " + fixture)
 		}
-		out.Predicates[real] = tr
+		out.Predicates[name] = tr
 	}
 	return out
 }
