@@ -77,6 +77,18 @@ var fixtures = []fixture{
 			return sqlite.New(ctx, zerolog.Nop(), filepath.Join(dir, "conduit.db"), storecompat.SQLiteTable)
 		},
 	},
+	// Written by sqlite v1.61.1, which the built-in connector bump of
+	// 2026-12-21 pulled in through apache/arrow-go. Read by v1.38.0, older
+	// than the v1.46.1 the previous release links, so it covers that rollback.
+	{
+		dir:       "../testdata/sqlite-v1.61.1",
+		module:    "modernc.org/sqlite",
+		writtenBy: "v1.61.1",
+		readBy:    "v1.38.0",
+		open: func(ctx context.Context, dir string) (database.DB, error) {
+			return sqlite.New(ctx, zerolog.Nop(), filepath.Join(dir, "conduit.db"), storecompat.SQLiteTable)
+		},
+	},
 }
 
 // TestStoreCompat_NewFixtureReopensWithOldLibraries opens a database

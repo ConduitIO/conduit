@@ -66,11 +66,20 @@ type Instance struct {
 	// the connector. If Config and LastActiveConfig are not the same, the
 	// connector will trigger a connector lifecycle event.
 	LastActiveConfig Config
+	// FirstStartPending is set by Service.Create and cleared by the start
+	// that records LastActiveConfig: it is this version's positive evidence
+	// that the connector has never started, so its first start may send
+	// "created". A source with no LastActiveConfig, no position and no
+	// FirstStartPending is refused instead (lifecycle_provenance.go, #3816).
+	// While it is set, the store record carries a LastActiveConfig that
+	// v0.21 to v0.23 cannot resolve, so they can neither start the connector
+	// nor send it "deleted" (Store.encode, pendingActiveConfig).
+	FirstStartPending bool `json:",omitempty"`
 
 	// dataMu guards the fields that change after the instance is published and
 	// that the API, export and the store read while a writer may be changing
-	// them: Plugin, Config, ProcessorIDs, State, UpdatedAt and
-	// LastActiveConfig. ID, Type, PipelineID, ProvisionedBy and CreatedAt never
+	// them: Plugin, Config, ProcessorIDs, State, UpdatedAt,
+	// LastActiveConfig and FirstStartPending. ID, Type, PipelineID, ProvisionedBy and CreatedAt never
 	// change. Writers go through mutate, readers through Snapshot (or
 	// Store.PrepareSet); see instance_data.go for the rules and the lock order.
 	// It is separate from the embedded RWMutex on purpose: that one is held
@@ -108,6 +117,28 @@ type Instance struct {
 	// connector record and need a write outside the rolled-back transaction.
 	// A process restart therefore loads the instance without it.
 	deleteHookRan bool
+
+	// lifecycleTracking carries which connectors an operator confirmed have
+	// never started. Set by the Service (Init, Create); nil for an instance
+	// built elsewhere, which skips the provenance check. See lifecycle_provenance.go (#3816).
+	lifecycleTracking *lifecycleTracking
+
+	// activeConfigPersistTimeout overrides DefaultActiveConfigPersistTimeout
+	// for tests; 0 means the default. See persistActiveConfig.
+	activeConfigPersistTimeout time.Duration
+	// activeConfigWrite is closed when the latest LastActiveConfig write
+	// (persistActiveConfig) has ended, whatever its outcome; nil if none was
+	// started. Read and written with the instance's write lock held. See
+	// checkActiveConfigWrite.
+	activeConfigWrite chan struct{}
+	// deleting is set by Close, in the same critical section that checks
+	// activeConfigWrite, and stays set while Service.Delete removes the
+	// record. A start that would write LastActiveConfig refuses while it is
+	// set (checkActiveConfigWrite), so no write can put the record back after
+	// the delete passed its check. Service.Delete clears it when the delete
+	// fails and the connector stays; Service.Restore clears it when a delete
+	// is rolled back. Read and written with the instance's write lock held.
+	deleting bool
 
 	sync.RWMutex
 }
@@ -225,12 +256,10 @@ func (i *Instance) newConnector(_ context.Context, dispenserFetcher PluginDispen
 			ackWake: make(chan struct{}),
 		}, nil
 	case TypeDestination:
-		errs := make(chan error)
 		return &Destination{
-			Instance:    i,
-			dispenser:   pluginDispenser,
-			errs:        errs,
-			persistErrs: newPersistErrReporter(errs),
+			Instance:  i,
+			dispenser: pluginDispenser,
+			errs:      make(chan error),
 		}, nil
 	default:
 		return nil, ErrInvalidConnectorType
@@ -270,6 +299,22 @@ func (i *Instance) Close(ctx context.Context, dispenserFetcher PluginDispenserFe
 	// stays nil while Open still sets i.connector. A shortcut keyed on the
 	// settings alone would skip newConnector's ErrConnectorRunning check and
 	// let the caller remove the record from under a live plugin.
+	// Invariant 3 (#3813): a LastActiveConfig write that outlived its Open
+	// would put the record back after the delete removed it. Refused even
+	// with force: force skips the plugin's hook, not the store's consistency.
+	// The check and the deleting mark are one critical section, so no start
+	// can begin a write between them (see checkActiveConfigWrite).
+	i.Lock()
+	pendingErr := i.checkActiveConfigWrite()
+	if pendingErr == nil {
+		i.deleting = true
+	}
+	i.Unlock()
+	// guard: connector-close-refuses-pending-active-config tests=^TestInstance_Close_RefusedWhileActiveConfigWritePending$
+	if pendingErr != nil {
+		return pendingErr
+	}
+
 	i.RLock()
 	neverStarted := i.LastActiveConfig.Settings == nil && i.connector == nil
 	i.RUnlock()

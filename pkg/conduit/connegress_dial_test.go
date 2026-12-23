@@ -165,6 +165,10 @@ func TestConnectorEgress_RebindRefusedAtDial(t *testing.T) {
 				"aws.secretAccessKey": "secret",
 				"aws.endpoint":        "http://" + net.JoinHostPort(host, port),
 				"aws.pathStyle":       "true",
+				// s3 v0.18.0 refuses listing mode at Open, before any request,
+				// unless it is accepted by name; without this the source never
+				// dials and the control below fails.
+				"cdc.allowLossyListing": "true",
 			}
 		}},
 	}

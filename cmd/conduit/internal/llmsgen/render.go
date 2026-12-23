@@ -195,6 +195,14 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries " +
 		"`code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) " +
 		"or 1 (runtime).\n")
+	b.WriteString("- Pipeline status: when the error that stopped a pipeline carries a Conduit error code, its status error " +
+		"(`state.error`, `conduit pipelines describe --json`) starts with `<code>: ` followed by the error text, and the " +
+		"`node stopped` and `pipeline stopped` log lines carry it in a `code` field. Connector errors carry their code only " +
+		"inside their own text. See [docs/operations/pipeline-status-error.md](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-status-error.md).\n")
+	b.WriteString("- A source error carrying `postgres.schema_drift.halt` is fatal: the pipeline goes `degraded` and the error " +
+		"recovery does not restart it, because the Postgres connector counts a restart as approval of the schema change. " +
+		"Start the pipeline to approve; revert the DDL first to reject. See " +
+		"[the ADR](https://github.com/ConduitIO/conduit/blob/main/docs/architecture-decision-records/20261212-connector-declared-fatal-codes.md).\n")
 	b.WriteString("- `provisioning.position_reset_refused`: a plan, or a source removed from or renamed in " +
 		"`pipelines.path`, would delete a stored source position. `pipelines apply` and `deploy` need " +
 		"`--allow-position-reset` for the reviewed plan; a restart refuses and leaves the pipeline stopped unless " +
@@ -251,6 +259,18 @@ func renderLLMSTxt(d generatedData) string {
 		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack_no_progress` count means a record the destination rejects " +
 		"and the default dead-letter queue does not take. `pipelines.error-recovery.max-same-record-retries` (default `-1`, off; the default will change to `10` " +
 		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
+	b.WriteString("- [Postgres connector stops](https://github.com/ConduitIO/conduit/blob/main/docs/operations/postgres-connector-stops.md): " +
+		"the built-in Postgres connector (v0.28.5 from Conduit v0.24.0) stops where v0.26.0 continued: `postgres.source.key_change_unsupported` " +
+		"(a key-changing UPDATE on a DEFERRABLE, float or array key, or without an unchanged TOASTed column; it repeats on every restart until the change is skipped " +
+		"by hand, and the replication slot holds WAL meanwhile: watch `pg_replication_slots` with `pg_wal_lsn_diff`), `postgres.source.primary_key_changed` " +
+		"(re-snapshot the table), `postgres.source.key_change_resume_mismatch`, `postgres.snapshot.composite_key_type_unsupported`, and the destination's " +
+		"`postgres.destination.old_key_invalid`, `old_key_mismatch`, `old_key_type_mismatch`, `numeric_column_type` and `drift_marker_modified`. " +
+		"From v0.28.5 a source never takes over or drops a replication slot it cannot prove it created: `postgres.source.slot_owned_elsewhere` " +
+		"(a source with no saved position on a slot it did not create, such as a second source on the default `conduitslot` or a pipeline upgraded " +
+		"before its first ack; give each source its own `logrepl.slotName`, or start once with `logrepl.allowSlotTakeover: true`), " +
+		"`postgres.source.start_position_lost` (a start with no position whose slot is gone, including every retry after a failed first start: recreate the connector), " +
+		"`postgres.source.publication_mismatch` and `publication_filtered` (the publication misses or filters a configured table), `postgres.source.slot_lost`, " +
+		"and a delete that keeps a slot it does not own logs `postgres.cleanup.slot_kept` (the slot retains WAL until dropped by hand).\n")
 	b.WriteString("- [Debezium-compatible output](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-compatible-output.md): " +
 		"the built-in Postgres source with `debezium.enabled`, a last `debezium.encode` processor and the Kafka destination write Debezium's topics, keys, envelope, " +
 		"Schema Registry subjects and tombstones (compat `2.6` and `3.5`, Avro or JSON). The pipeline is checked when it starts " +
@@ -267,7 +287,12 @@ func renderLLMSTxt(d generatedData) string {
 		"the badger and SQLite state stores commit to stable storage before an upstream ack is released, so a power loss does not lose acknowledged positions. " +
 		"Startup is refused with `store.durability_unsupported` (badger on a macOS volume without `F_FULLFSYNC`) or `store.not_durable` " +
 		"(Postgres with `fsync=off` or `synchronous_commit=off`). The only opt-out, for badger and SQLite, is `db.allowUnsyncedCommits=true`, " +
-		"logged as a warning on every start. Off by default.\n\n")
+		"logged as a warning on every start. Off by default.\n")
+	b.WriteString("- [Source lifecycle provenance unknown](https://github.com/ConduitIO/conduit/blob/main/docs/operations/connector-lifecycle-provenance-unknown.md): " +
+		"every connector start is recorded before the plugin opens, so a source gets the \"created\" lifecycle event only on its first start. " +
+		"A source this Conduit did not create (created by an older version, before an upgrade or during a downgrade), with no stored position " +
+		"and no recorded start, is refused with `connector.lifecycle_provenance_unknown` (the pipeline degrades) instead of getting \"created\". " +
+		"Recreate the connector, or list its ID in `connectors.lifecycle.confirm-first-start` if it has never started; that list is empty by default.\n\n")
 
 	// Static, like Deployment: a runbook link and the exit codes, which no code
 	// path here derives.

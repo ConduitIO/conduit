@@ -315,10 +315,10 @@ over without finding out why: the files are the specification.
 
 | | Image | Version |
 | --- | --- | --- |
-| Kafka Connect SMT classes, broker | `apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9` | 4.2.0 |
+| Kafka Connect SMT classes, broker | `ghcr.io/conduitio/mirror/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9` (mirror of `docker.io/apache/kafka`, same digest) | 4.2.0 |
 | Debezium Postgres connector and SMTs | `ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79` (mirror of `quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79`, same digest) | 3.7.0.Final |
-| Postgres | `postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37` (Docker Hub official, `16.16-bookworm`) | 16.16 |
-| Compiling the Java | `eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a` | 21-jdk |
+| Postgres | `ghcr.io/conduitio/mirror/postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37` (mirror of Docker Hub official `postgres:16.16-bookworm`, same digest) | 16.16 |
+| Compiling the Java | `ghcr.io/conduitio/mirror/eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a` (mirror of `docker.io/library/eclipse-temurin`, same digest) | 21-jdk |
 
 All four are manifest-list digests, set at the top of `capture.sh` (and written to
 `goldens/provenance.json`). Bumping one is a commit that changes the digest and re-captures;
@@ -346,16 +346,17 @@ control. Two fallbacks, in order:
    `ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983ed...`, the same manifest-list digest. The
    package is public: an anonymous token pulls the manifest (HTTP 200, checked 2026-12-10), so the
    oracle workflow needs no registry login. Re-run the mirror workflow, after adding the digest to
-   its allowlist, whenever the pin is bumped. The workflow also mirrors the three pins below (to
-   `ghcr.io/conduitio/mirror/{kafka,eclipse-temurin,postgres}`); `capture.sh` still pulls them from
-   Docker Hub until it is pointed at the mirror.
+   its allowlist, whenever the pin is bumped. The workflow mirrors every digest-pinned image the harnesses pull (to
+   `ghcr.io/conduitio/mirror/{debezium-connect,kafka,eclipse-temurin,postgres,cp-kafka,cp-schema-registry}`),
+   and `capture.sh` and `tests/debezium` now pull all of them from there, by the same digests.
 
-   The other three pins are on Docker Hub (`apache/kafka`, `eclipse-temurin`, official `postgres`),
-   which keeps old digests pullable (checked 2026-12-03: a 2024 `postgres:16.2-bookworm` digest still
-   resolves), so they are not mirrored. The Postgres pin used to be `quay.io/debezium/postgres`, which
-   rebuilds the `16` tag daily and drops the old digests; two pins in a row vanished within days
-   (#3355). The oracle only needs `pgoutput`, which the official image has, so it moved there. Only
-   Debezium Connect has no Docker Hub copy.
+   The other three pins also have Docker Hub copies (`apache/kafka`, `eclipse-temurin`, official
+   `postgres`), which keeps old digests pullable (checked 2026-12-03: a 2024 `postgres:16.2-bookworm`
+   digest still resolves), but a registry we do not control can still drop a digest, so they are
+   mirrored too. The Postgres pin used to be `quay.io/debezium/postgres`, which rebuilds the `16` tag
+   daily and drops the old digests; two pins in a row vanished within days (#3355). The oracle only
+   needs `pgoutput`, which the official image has, so it moved there. Only Debezium Connect has no
+   Docker Hub copy.
 
    The mirrored image is a redistribution. The Connect image is built on a Red Hat UBI base and
    bundles OpenJDK (GPLv2 with Classpath Exception) and other GPL-licensed layers; the source for

@@ -162,14 +162,15 @@ func (s *Store) PrepareSet(id string, instance *Instance) (func(context.Context)
 			Name:     instance.Config.Name,
 			Settings: instance.Config.Settings,
 		},
-		PipelineID:       instance.PipelineID,
-		Plugin:           instance.Plugin,
-		ProcessorIDs:     instance.ProcessorIDs,
-		ProvisionedBy:    instance.ProvisionedBy,
-		State:            instance.State,
-		CreatedAt:        instance.CreatedAt,
-		UpdatedAt:        instance.UpdatedAt,
-		LastActiveConfig: instance.LastActiveConfig,
+		PipelineID:        instance.PipelineID,
+		Plugin:            instance.Plugin,
+		ProcessorIDs:      instance.ProcessorIDs,
+		ProvisionedBy:     instance.ProvisionedBy,
+		State:             instance.State,
+		CreatedAt:         instance.CreatedAt,
+		UpdatedAt:         instance.UpdatedAt,
+		LastActiveConfig:  instance.LastActiveConfig,
+		FirstStartPending: instance.FirstStartPending,
 	}
 	unlock()
 
@@ -264,7 +265,18 @@ func (*Store) trimKeyPrefix(key string) string {
 }
 
 // encode a connector from Connector to []byte.
+//
+// A connector whose first start is pending is written with a
+// LastActiveConfig that an older Conduit cannot use (#3816, #3818; see
+// pendingActiveConfig). decode turns it back into "no LastActiveConfig". c must
+// be a copy the caller owns (PrepareSet).
 func (*Store) encode(c *Instance) ([]byte, error) {
+	if c.FirstStartPending {
+		// Invariant 3 (#3816): an older version must neither send "created"
+		// to a pending connector nor "deleted" when it deletes one.
+		// guard: connector-store-pending-start-hides-created-from-older-versions tests=^TestStore_FirstStartPending_OlderVersion(RefusesStart|DeleteNeedsForce)$
+		c.LastActiveConfig = pendingActiveConfig(c.Config)
+	}
 	b, err := json.Marshal(c)
 	if err != nil {
 		return nil, err
@@ -280,6 +292,17 @@ func (s *Store) decode(raw []byte) (*Instance, error) {
 	err := json.Unmarshal(raw, &conn)
 	if err != nil {
 		return nil, err
+	}
+	// Invariant 3 (#3816): the LastActiveConfig of a pending connector is the
+	// one encode wrote for older versions, not a recorded start; keeping it
+	// would withhold "created" from a new pipeline's first start. The pending
+	// key also marks it after an older version dropped FirstStartPending by
+	// rewriting the record: v0.21 to v0.23 cannot start a connector that
+	// carries it (pendingActiveConfig), so it has still never started.
+	// guard: connector-store-pending-start-reads-unstarted tests=^TestStore_FirstStartPending_(RoundTrip|FlagDroppedByOlderVersion_StillPending)$
+	if _, marked := conn.LastActiveConfig.Settings[FirstStartPendingSettingKey]; conn.FirstStartPending || marked {
+		conn.FirstStartPending = true
+		conn.LastActiveConfig = Config{}
 	}
 
 	if conn.State != nil {
@@ -310,4 +333,37 @@ func (s *Store) decode(raw []byte) (*Instance, error) {
 	}
 
 	return conn, nil
+}
+
+// FirstStartPendingSettingKey is the settings key that marks the stored
+// LastActiveConfig of a connector whose first start is pending (#3816,
+// #3818). It is deliberately outside the reserved "conduit." namespace:
+// v0.21 to v0.23 strip reserved keys from lifecycle-event settings before
+// resolving them, and the key must reach that resolution (see
+// firstStartPendingSettingValue). It never reaches a plugin from this version
+// (Instance.pluginSettings strips it).
+const FirstStartPendingSettingKey = "conduit-internal.firstStartPending"
+
+// firstStartPendingSettingValue is a malformed environment reference on
+// purpose. v0.21 to v0.23 resolve the previous settings of a lifecycle event
+// through env.ResolveSettings, and a malformed "${...}" fails it whatever the
+// operator's env.allow says (parseRef: only ${NAME} is supported). There, the
+// failure refuses a start before the "created" event (so it cannot send
+// "created" and then lose its asynchronous LastActiveConfig write to a crash),
+// and it refuses a plain delete with connector.delete_hook_unresolvable
+// (checkDeleteHook), while a forced delete deletes the connector without
+// "deleted" (so a Postgres source whose slot name another connector uses
+// does not drop that slot). See ConduitIO/conduit#3816 and #3818.
+const firstStartPendingSettingValue = "${conduit-internal: first start pending, written by Conduit v0.24 or later, see ConduitIO/conduit#3816}"
+
+// pendingActiveConfig is the LastActiveConfig encode stores for a pending
+// connector: its config plus the pending key. Older versions compare it with
+// the config as different, and fail to resolve it.
+func pendingActiveConfig(cfg Config) Config {
+	settings := make(map[string]string, len(cfg.Settings)+1)
+	for k, v := range cfg.Settings {
+		settings[k] = v
+	}
+	settings[FirstStartPendingSettingKey] = firstStartPendingSettingValue
+	return Config{Name: cfg.Name, Settings: settings}
 }

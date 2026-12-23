@@ -11,3 +11,4 @@
 # is tested by the CI definition it ships with.
 release/v0.20.x
 release/v0.22.x
+release/v0.23.x

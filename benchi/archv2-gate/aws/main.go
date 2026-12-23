@@ -82,7 +82,7 @@ const (
 	// is built from a checkout of this repository, so an older toolchain here
 	// either downloads one silently or fails the build.
 	// TestDefaultGoVersionMatchesRootModule pins it.
-	defaultGoVersion = "1.26.11"
+	defaultGoVersion = "1.26.12"
 
 	amiParameter   = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
 	ssmCorePolicy  = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"

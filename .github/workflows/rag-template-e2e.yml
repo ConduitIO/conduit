@@ -18,6 +18,12 @@ name: rag-template-e2e
 #
 # Not yet a required check (that's a repo-settings change to follow), matching
 # the rag-e2e / bundle-e2e precedent.
+#
+# Sibling refs are PINNED to the commits the released tags point at
+# (conduit-processor-ai v0.2.0, conduit-connector-pgvector v0.2.0): the template
+# installs released plugins, so this job tests what a user installs, not a
+# sibling's moving main. Bump the pins with each release the template needs;
+# override per run via workflow_dispatch to test against main.
 
 on:
   push:
@@ -33,17 +39,17 @@ on:
   workflow_dispatch:
     inputs:
       processor_ai_ref:
-        description: 'conduit-processor-ai ref to test against'
+        description: 'conduit-processor-ai ref to test against (default: the pinned v0.2.0 SHA)'
         required: false
-        default: 'main'
+        default: '16ba9c42c6a786aa2864817042ff842c2b70941a'
       pgvector_ref:
-        description: 'conduit-connector-pgvector ref to test against'
+        description: 'conduit-connector-pgvector ref to test against (default: the pinned v0.2.0 SHA)'
         required: false
-        default: 'main'
+        default: 'f75105ac26e02cca410af3d508883c35429a67dd'
 
 env:
-  PROCESSOR_AI_REF: ${{ github.event.inputs.processor_ai_ref || 'main' }}
-  PGVECTOR_REF: ${{ github.event.inputs.pgvector_ref || 'main' }}
+  PROCESSOR_AI_REF: ${{ github.event.inputs.processor_ai_ref || '16ba9c42c6a786aa2864817042ff842c2b70941a' }}
+  PGVECTOR_REF: ${{ github.event.inputs.pgvector_ref || 'f75105ac26e02cca410af3d508883c35429a67dd' }}
   # Resolve ConduitIO modules directly from GitHub (skips proxy.golang.org +
   # sum.golang.org index lag on fresh tags); third-party deps still use both.
   GOPRIVATE: github.com/conduitio/*

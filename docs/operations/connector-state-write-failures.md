@@ -17,6 +17,12 @@ failed to create transaction for connector batch: ...
 failed to commit connector batch: ...
 ```
 
+A connector that is starting wraps it as `could not durably record the connector's active config before opening the
+plugin: ...`. Conduit writes the config a lifecycle event was delivered for before it opens the plugin, so a crash
+cannot deliver the event twice (#3813); when that write fails, the plugin is not opened and the start fails. It is
+retried like any other start failure, and the plugin may get the same lifecycle event again before it opens, which
+is safe because it has not read anything yet.
+
 A stopping connector wraps it as `failed to persist source connector position during teardown: ...`
 or `failed to persist destination connector state: ...`. A source reports its teardown persist error
 only if the write fails within the teardown flush timeout (10 seconds); a failure after that is

@@ -399,6 +399,9 @@ func TestSource_AckBacklogBoundedWhilePersistFails(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	persister := newFailingWritePersister("test-connector-id", cerrors.New("store down"))
 	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
+	// Already ran with this config: Open writes nothing, so the failing
+	// store fails only the Acks below (#3813).
+	src.Instance.LastActiveConfig = src.Instance.Config
 	src.ackBacklogLimit = 6
 	expectSourceOpen(src, srcMock)
 	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).

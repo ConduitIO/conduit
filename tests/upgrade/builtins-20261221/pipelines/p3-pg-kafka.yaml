@@ -1,0 +1,21 @@
+version: "2.2"
+pipelines:
+  - id: p3-pg-kafka
+    status: running
+    description: postgres CDC -> kafka (postgres position v6 -> v7 and back)
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:postgres
+        settings:
+          url: postgres://postgres:pw@127.0.0.1:56831/src?sslmode=disable
+          tables: orders
+          cdcMode: logrepl
+          logrepl.slotName: upgbi_slot
+          logrepl.publicationName: upgbi_pub
+      - id: dst
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: 127.0.0.1:56832
+          topic: pgcdc

@@ -65,7 +65,11 @@ func (i *Instance) dataRLock() func() {
 // mutate runs fn, which assigns the mutable fields, with dataMu held for
 // writing. fn must not call anything that takes a lock.
 func (i *Instance) mutate(fn func()) {
-	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// nolintlint: wastedassign reports this line or not depending on the rest
+	// of the package (it stopped reporting it with #3813's changes, then
+	// reported it once the directive was dropped), so the directive must not
+	// be judged unused.
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign,nolintlint // the guard below is removable; the mutant keeps this no-op
 	// guard: connector-instance-write-lock tests=^TestInstance_DataLock_TakeLock$
 	unlock = i.dataLock()
 	defer unlock()
@@ -99,17 +103,18 @@ func (i *Instance) Snapshot() *Instance {
 	unlock = i.dataRLock()
 	defer unlock()
 	return &Instance{
-		ID:               i.ID,
-		Type:             i.Type,
-		Config:           cloneConfig(i.Config),
-		PipelineID:       i.PipelineID,
-		Plugin:           i.Plugin,
-		ProcessorIDs:     slices.Clone(i.ProcessorIDs),
-		State:            cloneState(i.State),
-		ProvisionedBy:    i.ProvisionedBy,
-		CreatedAt:        i.CreatedAt,
-		UpdatedAt:        i.UpdatedAt,
-		LastActiveConfig: cloneConfig(i.LastActiveConfig),
+		ID:                i.ID,
+		Type:              i.Type,
+		Config:            cloneConfig(i.Config),
+		PipelineID:        i.PipelineID,
+		Plugin:            i.Plugin,
+		ProcessorIDs:      slices.Clone(i.ProcessorIDs),
+		State:             cloneState(i.State),
+		ProvisionedBy:     i.ProvisionedBy,
+		CreatedAt:         i.CreatedAt,
+		UpdatedAt:         i.UpdatedAt,
+		LastActiveConfig:  cloneConfig(i.LastActiveConfig),
+		FirstStartPending: i.FirstStartPending,
 	}
 }
 

@@ -49,6 +49,10 @@ var (
 	// refuses to start until it is deleted and created again, or Conduit is
 	// restarted after the resources were checked (#3137).
 	CodeConnectorDeleteHookRan = conduiterr.Register("connector.delete_hook_ran", codes.FailedPrecondition)
+	// CodeConnectorDeleting is raised when a connector is started while it is
+	// being deleted. The start would write the connector's record (its active
+	// config) after the delete removed it, and bring it back (#3813).
+	CodeConnectorDeleting = conduiterr.Register("connector.deleting", codes.FailedPrecondition)
 	// CodeConnectorDeleteHookFailed is raised when a connector's delete is
 	// refused because the plugin's "deleted" hook did not succeed: the plugin
 	// could not be dispensed (a missing or broken binary) or its hook returned

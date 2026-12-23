@@ -344,8 +344,8 @@ func (s *Source) Open(ctx context.Context) (err error) {
 		// ensure the plugin gets torn down if something bad happens
 		if err != nil {
 			// The node does not call Teardown after a failed Open, so nothing
-			// will read errs: a lifecycle-event persist registered below
-			// must not block its persister callback on it (#2925).
+			// will read errs; stop the reporter so no persister callback can
+			// block on it (#2925).
 			s.persistErrs.stop()
 			_, tdErr := s.plugin.Teardown(ctx, pconnector.SourceTeardownRequest{})
 			if tdErr != nil {
@@ -360,29 +360,9 @@ func (s *Source) Open(ctx context.Context) (err error) {
 		return err
 	}
 
-	lifecycleEventTriggered, err := s.triggerLifecycleEvent(ctx, s.Instance.LastActiveConfig.Settings, s.Instance.Config.Settings)
+	err = s.activateConfig(ctx)
 	if err != nil {
 		return err
-	}
-
-	if lifecycleEventTriggered {
-		// when a lifecycle event is successfully triggered we consider the config active
-		s.Instance.markConfigActive()
-		// persist connector in the next batch to store last active config
-		// Any flush registered after this one stores the whole instance
-		// (including LastActiveConfig), so the first Ack flush supersedes a
-		// failure of this one.
-		s.ackMu.Lock()
-		supersededAt := s.nextAckSeq + 1
-		s.ackMu.Unlock()
-		err = s.Instance.persister.Persist(ctx, s.Instance, 1, func(err error) {
-			if err != nil {
-				s.reportPersistError(supersededAt, err)
-			}
-		})
-		if err != nil {
-			return err
-		}
 	}
 
 	err = s.open(ctx)
@@ -690,7 +670,9 @@ func (s *Source) Read(ctx context.Context) ([]opencdc.Record, error) {
 	}
 	resp, err := res.resp, res.err
 	if err != nil {
-		return nil, err
+		// A connector-declared fatal code degrades the pipeline instead of
+		// letting the error recovery restart it (#3789).
+		return nil, classifySourceError(err)
 	}
 
 	now := strconv.FormatInt(time.Now().UnixNano(), 10)
@@ -1303,12 +1285,11 @@ func (s *Source) preparePluginCall() (func(), error) {
 	return s.wg.Done, nil
 }
 
-// state returns the SourceState for this connector.
-func (s *Source) state() SourceState {
-	if s.Instance.State != nil {
-		return s.Instance.State.(SourceState)
-	}
-	return SourceState{}
+// state returns the SourceState for this connector, or a
+// CodeConnectorLifecycleStateUnknown error when the stored state is of another
+// type (see sourceStateOf).
+func (s *Source) state() (SourceState, error) {
+	return sourceStateOf(s.Instance)
 }
 
 func (s *Source) configure(ctx context.Context) error {
@@ -1326,8 +1307,16 @@ func (s *Source) configure(ctx context.Context) error {
 
 func (s *Source) open(ctx context.Context) error {
 	s.Instance.logger.Trace(ctx).Msg("opening source connector plugin")
-	_, err := s.plugin.Open(ctx, pconnector.SourceOpenRequest{
-		Position: s.state().Position,
+	st, err := s.state()
+	// Invariant 2 (#3813): the plugin is opened only at a position read from
+	// a SourceState; any other stored type refuses the start with a coded
+	// error, never a panic and never a start from no position.
+	// guard: connector-source-open-refuses-unknown-state tests=^TestSource_Open_UnknownStateType_DoesNotPanic$
+	if err != nil {
+		return err
+	}
+	_, err = s.plugin.Open(ctx, pconnector.SourceOpenRequest{
+		Position: st.Position,
 	})
 	if err != nil {
 		return cerrors.Errorf("could not open source connector plugin: %w", s.Instance.redactError(err))
@@ -1348,6 +1337,115 @@ func (s *Source) run(ctx context.Context) error {
 	s.pendingRecv = nil
 	s.stopStream = stopStream
 	s.streamCtx = ctx
+	return nil
+}
+
+// activateConfig delivers the lifecycle event Open owes the plugin, if any,
+// and records the start durably as LastActiveConfig before Open goes on to
+// open the plugin (see lifecycle_config.go, #3813, and
+// lifecycle_provenance.go, #3816).
+//
+// Every start that finds LastActiveConfig different from the config records
+// it, whether the plugin implemented the event or answered Unimplemented, and
+// a first start with no settings records an empty settings map. So once a
+// source has started, a later plugin that implements the events gets
+// "updated" or nothing, never "created".
+//
+// A source with no LastActiveConfig is decided from its stored state:
+//
+//   - a stored position: it already ran, so it does not get "created"; its
+//     LastActiveConfig is backfilled with the current config instead
+//     (sourceHasStoredProgress);
+//   - no position and not FirstStartPending (not created by a version that
+//     records starts): it may have run under an older version, so it is
+//     refused with CodeConnectorLifecycleProvenanceUnknown unless the
+//     operator confirmed its first start
+//     (connectors.lifecycle.confirm-first-start);
+//   - otherwise it is new and gets "created".
+func (s *Source) activateConfig(ctx context.Context) error {
+	// Invariant 3 (#3813): refused while the connector is being deleted (a
+	// write would bring its record back), and while an earlier start's write
+	// is in flight (memory already holds the new LastActiveConfig; deciding
+	// from it would deliver no event and open the plugin with nothing durable).
+	// guard: connector-source-refuses-pending-active-config tests=^TestSource_Open_RefusedWhileActiveConfigWritePending$
+	if err := s.Instance.checkActiveConfigWrite(); err != nil {
+		return err
+	}
+	last := s.Instance.LastActiveConfig.Settings
+	current := eventSettings(last, s.Instance.Config.Settings)
+	if last == nil {
+		// The state is checked whatever the settings are; only the backfill
+		// and the provenance check (and, in triggerLifecycleEvent, the event)
+		// depend on them.
+		existing, err := sourceHasStoredProgress(s.Instance)
+		// Invariant 3 (#3813): state that cannot be read as a position
+		// refuses the start; guessing "new" would deliver "created" to a
+		// source that may already have run.
+		// guard: connector-source-lifecycle-unknown-state-fails-closed tests=^TestSource_Open_UnknownStateTypeWithoutLastActiveConfig_Refuses$
+		if err != nil {
+			return err
+		}
+
+		// Invariant 3 (#3813): a source that already holds a position is not
+		// new; "created" would tell its plugin to start as if for the first
+		// time (Kinesis startFromLatest: at the tip of the stream, skipping
+		// records).
+		// guard: connector-source-lifecycle-backfill-skips-created tests=^TestSource_Open_StoredPositionWithoutLastActiveConfig_Backfills$
+		if existing && current != nil {
+			s.Instance.logger.Info(ctx).
+				Msg("source connector has a stored position but no last active config (created before lifecycle events, " +
+					"by a plugin without them, or imported); recording the current config as active without delivering " +
+					"the \"created\" lifecycle event")
+			return s.Instance.persistActiveConfig(ctx)
+		}
+
+		if !existing && current != nil {
+			if err := s.checkProvenance(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	_, err := s.triggerLifecycleEvent(ctx, last, current)
+	if err != nil {
+		return err
+	}
+	if s.isEqual(last, current) && last != nil {
+		return nil // started before with this config: nothing to record
+	}
+	// Invariant 3 (#3813, #3816): the start is durable before the plugin
+	// opens, whether the plugin got the event or answered Unimplemented
+	// (triggerLifecycleEvent then returns no error and false), and with no
+	// settings at all (recorded as an empty map). A crash after this point
+	// cannot deliver "created" again; a crash before it repeats it before
+	// anything was read. Not recording an Unimplemented start made a later
+	// plugin upgrade get "created" after the source had run (#3816).
+	// guard: connector-source-lifecycle-config-durable-before-open tests=^TestSource_Open_(ActiveConfigDurableBeforePluginOpen|UnimplementedLifecycle_RecordsStart)$
+	err = s.Instance.persistActiveConfig(ctx)
+	return err
+}
+
+// checkProvenance refuses the start of a source with no LastActiveConfig, no
+// stored position and no FirstStartPending, unless the operator confirmed that it never started (#3816). It is called
+// only when "created" would otherwise be delivered.
+func (s *Source) checkProvenance(ctx context.Context) error {
+	t := s.Instance.lifecycleTracking
+	if !t.provenanceUnknown(s.Instance) {
+		return nil
+	}
+	// Invariant 3 (#3816): fail closed. Conduit cannot tell this source from
+	// one an older version started without recording it, and "created" makes
+	// a connector start as if for the first time (Kinesis startFromLatest:
+	// at the tip, skipping what it had not acked). Only the operator's
+	// confirmation for this connector lets it through.
+	// guard: connector-source-provenance-unknown-refuses tests=^TestSource_Open_PreTrackingWithoutPositionOrStart_Refuses$
+	if !t.confirmed[s.Instance.ID] {
+		return provenanceError(s.Instance)
+	}
+	s.Instance.logger.Warn(ctx).
+		Msgf("source connector has no stored position and no recorded start, and was not created by a Conduit "+
+			"version that records starts; %s confirms it has never started, so it gets the \"created\" lifecycle event",
+			ConfirmFirstStartConfigPath)
 	return nil
 }
 

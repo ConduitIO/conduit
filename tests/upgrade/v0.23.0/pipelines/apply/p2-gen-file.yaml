@@ -1,0 +1,27 @@
+version: "2.2"
+pipelines:
+  - id: p2-gen-file
+    status: running
+    description: deployed by CLI; generator -> field.set -> file
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:generator
+        settings:
+          format.type: structured
+          format.options.id: int
+          format.options.name: string
+          recordCount: "3000"
+          rate: "100"
+          operations: create
+      - id: dst
+        type: destination
+        plugin: builtin:file
+        settings:
+          path: ./files/p2.out
+    processors:
+      - id: tag
+        plugin: field.set
+        settings:
+          field: .Payload.After.tag
+          value: p2

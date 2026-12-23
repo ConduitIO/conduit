@@ -46,17 +46,11 @@ type Destination struct {
 	plugin    connectorPlugin.DestinationPlugin
 
 	// errs is used to signal the node that the connector experienced an error
-	// when it was processing something asynchronously (e.g. persisting state).
+	// when it was processing something asynchronously. A destination has no
+	// asynchronous state write since its lifecycle-event write became
+	// synchronous (#3813), so nothing sends on it today; it is kept because
+	// the node reads Errors() from every connector.
 	errs chan error
-	// persistErrs delivers persister failures to errs without ever blocking
-	// a persister callback forever (see persistErrReporter). Stopped when
-	// Teardown starts and when Open fails after registering a persist.
-	// Created in Instance.Connector.
-	persistErrs *persistErrReporter
-	// pendingPersistErr holds a persist failure that could not be delivered
-	// on errs, returned by Teardown. Guarded by pendingMu.
-	pendingMu         sync.Mutex
-	pendingPersistErr error
 
 	// stream is the stream used to exchange records and acks with the
 	// destination plugin.
@@ -145,10 +139,6 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 	defer func() {
 		// ensure the plugin gets torn down if something bad happens
 		if err != nil {
-			// The node does not call Teardown after a failed Open, so nothing
-			// will read errs: a lifecycle-event persist registered below
-			// must not block its persister callback on it (#2925).
-			d.persistErrs.stop()
 			_, tdErr := d.plugin.Teardown(ctx, pconnector.DestinationTeardownRequest{})
 			if tdErr != nil {
 				d.Instance.logger.Err(ctx, tdErr).Msg("could not tear down destination connector plugin")
@@ -164,21 +154,28 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 
 	// TODO add proper support for lifecycle events to DLQs (see https://github.com/ConduitIO/conduit/issues/1016#issuecomment-1535119773)
 	if d.Instance.ProvisionedBy != ProvisionTypeDLQ {
-		var lifecycleEventTriggered bool
-		lifecycleEventTriggered, err = d.triggerLifecycleEvent(ctx, d.Instance.LastActiveConfig.Settings, d.Instance.Config.Settings)
+		// Invariant 3 (#3813): see Source.activateConfig.
+		// guard: connector-destination-refuses-pending-active-config tests=^TestDestination_Open_RefusedWhileActiveConfigWritePending$
+		if err = d.Instance.checkActiveConfigWrite(); err != nil {
+			return err
+		}
+		last := d.Instance.LastActiveConfig.Settings
+		current := eventSettings(last, d.Instance.Config.Settings)
+		_, err = d.triggerLifecycleEvent(ctx, last, current)
 		if err != nil {
 			return err
 		}
 
-		if lifecycleEventTriggered {
-			// when a lifecycle event is successfully triggered we consider the config active
-			d.Instance.markConfigActive()
-			// persist connector in the next batch to store last active config
-			err = d.Instance.persister.Persist(ctx, d.Instance, 1, func(err error) {
-				if err != nil {
-					d.reportPersistError(err)
-				}
-			})
+		if last == nil || !d.isEqual(last, current) {
+			// Invariant 3 (#3813, #3816): the start is durable before the
+			// plugin opens, whether the plugin got the event or answered
+			// Unimplemented, and with no settings at all (recorded as an
+			// empty map), so a crash after the plugin wrote anything, or a
+			// later plugin that implements the events, cannot get "created"
+			// again. A failed write fails Open and the plugin is never
+			// opened. See lifecycle_config.go.
+			// guard: connector-destination-lifecycle-config-durable-before-open tests=^TestDestination_Open_(ActiveConfigDurableBeforePluginOpen|UnimplementedLifecycle_RecordsStart)$
+			err = d.Instance.persistActiveConfig(ctx)
 			if err != nil {
 				return err
 			}
@@ -225,13 +222,8 @@ func (d *Destination) Stop(ctx context.Context, lastPosition opencdc.Position) e
 	return nil
 }
 
-// Teardown closes the destination's stream and plugin. It returns an error if
-// a persist failure for this destination arrived after errs stopped being
-// read (see reportPersistError), even when the plugin tore down cleanly.
+// Teardown closes the destination's stream and plugin.
 func (d *Destination) Teardown(ctx context.Context) error {
-	// From here on nothing reads errs; persist failures are kept instead.
-	d.persistErrs.stop()
-
 	// lock destination as we are about to mutate the plugin field
 	d.Instance.Lock()
 	defer d.Instance.Unlock()
@@ -258,37 +250,12 @@ func (d *Destination) Teardown(ctx context.Context) error {
 		d.Instance.persister.ConnectorStopped()
 	}
 
-	d.pendingMu.Lock()
-	persistErr := d.pendingPersistErr
-	d.pendingMu.Unlock()
-	if persistErr != nil {
-		persistErr = cerrors.Errorf("failed to persist destination connector state: %w", persistErr)
-	}
-
 	if err != nil {
-		return cerrors.Join(cerrors.Errorf("could not tear down destination connector plugin: %w", err), persistErr)
-	}
-	if persistErr != nil {
-		return persistErr
+		return cerrors.Errorf("could not tear down destination connector plugin: %w", err)
 	}
 
 	d.Instance.logger.Info(ctx).Msg("destination connector plugin successfully torn down")
 	return nil
-}
-
-// reportPersistError surfaces a failed state write for this destination on
-// errs while the node reads it. Once persistErrs is stopped it keeps the
-// error for Teardown instead, so the persister callback it runs in never
-// blocks forever (see persistErrReporter).
-func (d *Destination) reportPersistError(err error) {
-	if d.persistErrs.send(err) {
-		return
-	}
-	d.pendingMu.Lock()
-	d.pendingPersistErr = cerrors.Join(d.pendingPersistErr, err)
-	d.pendingMu.Unlock()
-	d.Instance.logger.Err(context.Background(), err).
-		Msg("failed to persist destination connector state while stopping")
 }
 
 func (d *Destination) Write(ctx context.Context, recs []opencdc.Record) error {

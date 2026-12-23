@@ -1,0 +1,25 @@
+version: "2.2"
+pipelines:
+  - id: p5-date
+    status: running
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:generator
+        settings:
+          format.type: structured
+          format.options.id: int
+          recordCount: "5"
+          rate: "5"
+          operations: create
+      - id: dst
+        type: destination
+        plugin: builtin:file
+        settings:
+          path: ./files/p5.out
+    processors:
+      - id: when
+        plugin: field.set
+        settings:
+          field: .Payload.After.when
+          value: '{{ date "2006-01-02" .Payload.After.missing }}'

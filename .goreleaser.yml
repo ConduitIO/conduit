@@ -1,6 +1,9 @@
 version: 2
 builds:
-  - main: ./cmd/conduit/main.go
+  # The package, not ./cmd/conduit/main.go: Go stamps vcs.revision only when
+  # it builds a package of the main module, and a build from a .go file
+  # carries no VCS settings (the v0.23.0 binaries reported commit "unknown").
+  - main: ./cmd/conduit
     id: conduit
     binary: conduit
     goos:
@@ -18,6 +21,10 @@ builds:
       - -trimpath
     ldflags:
       - "-s -w -X 'github.com/conduitio/conduit/pkg/conduit.version={{ .Tag }}'"
+    # Fail closed: a release binary must prove the commit it was built from.
+    hooks:
+      post:
+        - cmd: ./scripts/check-build-vcs.sh "{{ .Path }}" "{{ .FullCommit }}"
 archives:
   - ids:
       - conduit

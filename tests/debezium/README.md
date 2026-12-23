@@ -8,10 +8,10 @@ same bytes, and every intentional difference has to be listed against a field he
 
 ## What is captured
 
-| Debezium | Image (pinned by digest in `capture.sh`) | Compat level |
+| Debezium | Image (pinned by digest in `capture.sh`; mirror of `quay.io/debezium/connect`, same digest) | Compat level |
 | --- | --- | --- |
-| 2.7.4.Final | `quay.io/debezium/connect@sha256:5a62d0fb…` | `2.6` (2.6.0.Beta1 to 3.0.4) |
-| 3.7.0.Final | `quay.io/debezium/connect@sha256:b9b983ed…` | `3.5` (3.5 and later) |
+| 2.7.4.Final | `ghcr.io/conduitio/mirror/debezium-connect@sha256:5a62d0fb…` | `2.6` (2.6.0.Beta1 to 3.0.4) |
+| 3.7.0.Final | `ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983ed…` | `3.5` (3.5 and later) |
 
 The 3.7.0 goldens were captured with `sha256:65a33b21…`, which quay.io no longer serves: the
 `3.7.0.Final` tag was re-published (its index digest changed and the old one answers

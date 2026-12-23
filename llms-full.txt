@@ -72,7 +72,7 @@ Source batching: a source that leaves `sdk.batch.size` and `sdk.batch.delay` uns
 
 Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own defaults) and hands the connector `0` for them, so the connector does not batch as well. Built-in destinations that batch with nothing set: file (1000 records / 100ms), kafka (1000 records / 100ms), postgres (1000 records / 100ms), s3 (1000 records / 1s). It writes a partial batch at the latest `sdk.batch.delay` after its first record, even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with `pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with `pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. Runbook: docs/operations/archv2-destination-batching.md.
 
-### file (v0.14.0)
+### file (v0.14.1)
 
 A file source and destination plugin for Conduit.
 
@@ -424,7 +424,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### generator (v0.11.0)
+### generator (v0.11.2)
 
 A plugin capable of generating dummy records (in different formats).
 
@@ -533,7 +533,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.20.1)
+### kafka (v0.21.1)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -553,7 +553,20 @@ position.
 
 Each Kafka header is emitted as a metadata entry `kafka.header.<key>` holding
 the header value. Metadata is a string map, so a key that repeats in one
-record keeps its last value.
+record keeps its last value there, and a null value is an empty one.
+
+`kafka.headers` is the source of truth for a record's headers. The source
+always emits it when the record has headers: the full ordered list as JSON
+(`[{"k":<base64 key>,"v":<base64 value or null>}, ...]`), with repeated keys as
+separate elements, binary keys and values, and null kept apart from empty.
+The `kafka.header.<key>` entries are a last-value-wins view kept for existing
+processors. With every record that has headers the source also emits
+`kafka.headers.marker`, a JSON value holding a digest of `kafka.headers` and
+a digest of the per-key entries as emitted. The Kafka destination uses it to
+tell which of the two a processor changed (see the destination's Headers
+section). The
+marker, the list and the entries together add roughly 2.4 to 2.7 times the
+size of short headers to each record's metadata.
 
 A header whose key or value is not valid UTF-8 is emitted unchanged, but a
 record carrying it cannot be marshalled as an OpenCDC protobuf record: it
@@ -566,11 +579,15 @@ and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
 
-With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
-entry instead (the raw bytes stay in `kafka.headers`) and logs
-`KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
-base64 in `header_key_b64`, and counts the entries in
-`kafka_source_legacy_header_omitted_total`. The record is still delivered.
+With `emitMirrorMetadata` on, the record stays safe to marshal and no header
+is left out of the per-key view. A header whose value is not valid UTF-8 is
+emitted as `kafka.headerb64.<key>` holding the standard padded base64 of the
+value, and a header whose key is not valid UTF-8 as
+`kafka.headerkey.<key>`, where `<key>` is the unpadded base64url of the key
+and the value is the standard padded base64 of the header value. A
+processor can edit or delete such an entry like any other; the Kafka
+destination always decodes these two namespaces. `kafka.header.<key>` keeps
+its raw value for every header in the default output, as before.
 
 **Batching**
 
@@ -609,6 +626,62 @@ connector SDK:
 
 See [this article](https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format) for more
 info on configuring the output format.
+
+**Headers**
+
+Outside mirror mode the destination writes the record's Kafka headers. It
+reads only the per-key entries (`kafka.header.<name>`,
+`kafka.headerb64.<name>` and `kafka.headerkey.<base64url key>`),
+`kafka.headers` and `kafka.headers.marker`; `opencdc.*`, `conduit.*` and every other metadata key
+are never written as a header.
+
+- Without `kafka.headers` (a record from another producer) it writes one
+  header per per-key entry, ordered by name. The value of a
+  `kafka.header.<name>` entry is its bytes verbatim, binary included, and an
+  empty entry is an empty value; a `kafka.headerb64.<name>` or
+  `kafka.headerkey.<key>` entry is base64 decoded first, and invalid base64
+  fails the record with `KAFKA_HEADERS_INVALID`. A key with entries in two
+  namespaces fails it with `KAFKA_HEADERS_CONFLICT`. Repeated keys and null values cannot be restored from these
+  entries.
+- With `kafka.headers` (the Kafka source emits it) the list is the source of
+  truth: order, repeated keys, binary keys and values, and null against
+  empty values arrive unchanged. The source also emits
+  `kafka.headers.marker`: a digest of the list and a digest of the per-key
+  entries as emitted (version 2; a version 1 marker, which digests
+  `kafka.header.<name>` only and lists the keys it left out, is still read).
+  The destination compares the digests with what it received:
+  - neither changed: the list is written;
+  - only the entries changed (a processor edited, added or removed
+    per-key entries): the changes are applied to the list. An
+    entry equal to the last value of its key leaves the key as the list has
+    it. A different entry replaces all values of that key with the one
+    value, at the position of the key's first element. An entry for a key not
+    in the list is appended. A key of the list with no entry in any namespace is
+    removed (only for a version 1 marker, the keys it lists as left out are
+    kept);
+  - only `kafka.headers` changed: the list is written;
+  - both changed, `kafka.headers` removed, or a marker that does not describe
+    the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Make the
+    views agree again (undo the edit to one of them). Removing
+    `kafka.headers.marker` does not skip the check, see the next item. If
+    you removed `kafka.headers`, also remove the marker: the destination
+    then writes one header per remaining per-key entry.
+- A `kafka.headers` without a marker (a source that predates it, or a
+  marker a processor removed) is written as the list only if the per-key
+  entries agree with it: each entry equals the last value of its key in the
+  list, and every key of the list has an entry, except that a key or value
+  that is not valid UTF-8 may have none. Otherwise the record
+  fails with `KAFKA_HEADERS_CONFLICT`. To write only the per-key entries,
+  remove `kafka.headers` and the marker.
+
+A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID` and a
+malformed marker with `KAFKA_HEADERS_MARKER_INVALID`. A header is written,
+edited or removed by the user, never dropped silently. To send records
+without headers, remove `kafka.headers`, `kafka.headers.marker` and the
+per-key entries with a processor. Before
+[#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)
+the destination dropped all headers outside mirror mode: consumers of the
+destination topic now see them.
 
 **Batching**
 
@@ -803,6 +876,12 @@ source. Rules and caveats:
   partition may hold later records before an earlier one, and the connector
   logs a WARN with `kafka_destination_post_enqueue_errors_total`. The remedy
   is to re-seed the affected partition.
+- In mirror mode a record whose `kafka.headers` metadata is missing fails
+  with `KAFKA_HEADERS_MISSING`: set `emitMirrorMetadata` on the source, or
+  set `allowLossyHeaders` to rebuild the headers from the per-key entries
+  (repeated keys collapse and order is not kept). A malformed
+  `kafka.headers` fails with `KAFKA_HEADERS_INVALID`; a processor rewrote
+  it, so do not edit it.
 - A mirror pipeline must keep the default error policy (a DLQ with
   `window-size: 0` or a nack threshold above 0 turns a configuration error
   into silent record loss).
@@ -875,8 +954,7 @@ increase: that partition may now be out of order),
 `kafka_destination_topic_config_refresh_failures_total{topic,class}`,
 `kafka_destination_unchecked_topic_config{topic}`,
 `kafka_destination_lossy_header_fallback_total{topic}`,
-`kafka_destination_produce_timeouts_total{topic}` and
-`kafka_source_legacy_header_omitted_total{topic}`. A standalone connector or
+`kafka_destination_produce_timeouts_total{topic}`. A standalone connector or
 an embedded Conduit does not expose them; the same names are log fields
 there. Every error code, its cause and its fix are in
 `docs/operations/kafka-mirror.md` in the connector repository.
@@ -981,7 +1059,7 @@ Author: Meroxa, Inc.
 | `topic` | string | {{ index .Metadata "opencdc.collection" }} | no | Topic is the Kafka topic. It can contain a [Go template](https://pkg.go.dev/text/template) that will be executed for each record to determine the topic. By default, the topic is the value of the `opencdc.collection` metadata field. |  |
 | `topicConfigRefreshInterval` | duration | 5m | no | TopicConfigRefreshInterval is how often the cached destination topic configuration is read again in mirror mode. Minimum 10s. A configuration change (an operator lowers retention.ms) is picked up within this interval; records produced in between are not re-checked. |  |
 
-### log (v0.9.0)
+### log (v0.9.2)
 
 A destination connector that logs all incoming records.
 
@@ -1061,7 +1139,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### postgres (v0.25.2)
+### postgres (v0.28.5)
 
 Conduit connector for PostgreSQL
 
@@ -1154,6 +1232,16 @@ first start or at its next `TRUNCATE`:
   `default_query_exec_mode=exec` or `simple_protocol` the destination does not know the
   column type, so a time with a part below a microsecond is refused for every column,
   `json`, `jsonb` and `text` included. See "Keys, columns and acknowledgements" below.
+- **`postgres.destination.numeric_column_type`** (destination): a decimal (`big.Rat`)
+  value written to a column whose type does not store a number as a number
+  (`boolean`, `date`, `timestamp`, `timestamptz`, `interval`, `bytea`, `money`,
+  `json`, `jsonb`, `xml`, `bit`, `inet` and others), or whose type cannot be resolved.
+  Earlier versions stored it silently (`1` as `true`, `20261012` as a date). The
+  error names the column and its type, and nothing in the batch is written or
+  acknowledged. Fix: change the column to `numeric`, an integer, `real` or
+  `double precision` type (or `text`, `varchar`, `char` or `oid` for a value that
+  fits), or convert the field before the destination, for example with a
+  processor. See "Numeric columns" below.
 
 **Source**
 
@@ -1244,8 +1332,10 @@ the previous behaviour back.
 **Logical Replication Configuration**
 
 When the connector switches to CDC mode, it attempts to run the initial setup commands
-to create its logical replication slot and publication. It will connect to an existing
-slot if one with the configured name exists.
+to create its logical replication slot and publication. A source with a saved position
+resumes from the slot with the configured name. A new source (no saved position) uses an
+existing slot of that name only if it created it itself; see
+[One slot per source](#one-slot-per-source).
 
 The Postgres user specified in the connection URL must have sufficient privileges to
 run all of these setup commands, or it will fail.
@@ -1274,9 +1364,98 @@ pipelines:
           level: info
 ```
 
-:warning: When the connector or pipeline is deleted, the connector will automatically
-attempt to delete the replication slot and publication. This is the default behaviour
-and can be disabled by setting `logrepl.autoCleanup` to `false`.
+:warning: When the connector or pipeline is deleted, the connector drops the replication
+slot and the publication it created (`logrepl.autoCleanup: true`, the default; set it to
+`false` to keep them). It drops only what it can prove it created, see below.
+
+**One slot per source**
+
+Every source defaults to the slot `conduitslot` and the publication `conduitpub`. **Give
+each source on a database its own `logrepl.slotName` and `logrepl.publicationName`.** Two
+sources on one slot consume each other's changes, and before v0.28.5 deleting either one
+dropped the slot the other depended on, with every change it had not delivered (#557).
+
+Since v0.28.5 the connector fails closed instead:
+
+- Every slot identity beacon the source writes into the WAL also carries an owner tag, a
+  hash of the Conduit connector ID and the slot name, and the source writes one more
+  when it stops. The last owner tag a slot still decodes names the source that owns it.
+  A slot created by anything else carries none.
+- A source with no saved position that finds an existing slot of its name uses it only
+  if the slot's owner tag is its own (an earlier start that stopped before saving a
+  position). Otherwise it refuses to start with `postgres.source.slot_owned_elsewhere`,
+  which names the slot and the reason: another connection streams from it, another
+  source owns it, it carries no owner tag (created by hand, by another client, or by a
+  version before v0.28.5 that has not run since), or the server cannot carry owner tags
+  (Postgres 13, a standby). Fix: set a unique `logrepl.slotName` and
+  `logrepl.publicationName`. If the slot is left over and nothing uses it, drop it
+  (`SELECT pg_drop_replication_slot('<slot>')`). To take a slot over on purpose, start once
+  with `logrepl.allowSlotTakeover: true` and remove it afterwards: from then on the slot
+  carries this source's owner tag. Taking over a slot another source or client still uses
+  is data loss for that one: it loses the changes this source consumes. It can also lose
+  changes this source has not read yet: if this source ran before on a slot of this name
+  and that slot was dropped and created again, the takeover adopts the new slot, and the
+  changes the old one held that were never delivered are lost. Set it only when you accept
+  that.
+- A source with a saved position is checked by its position (see
+  [Resuming on a replication slot that was replaced](#resuming-on-a-replication-slot-that-was-replaced)).
+  Pipelines that ran before the upgrade keep running with no setting. If its slot carries
+  another connector's owner mark (`logrepl.slotName` was changed to another source's slot),
+  it refuses to start with `postgres.source.slot_owned_elsewhere`, unless
+  `logrepl.allowSlotTakeover: true`.
+- Deleting a source drops its slot only if the slot's last owner tag is its own, and
+  never terminates the connection that streams from a slot: a slot still in use after
+  10 seconds is kept. It drops the publication only if the connector created it (it
+  writes an owner tag into the publication's comment) and no logical replication slot
+  remains in the database, since any of them may stream from it. Everything kept is
+  logged as a warning, `postgres.cleanup.slot_kept` or `postgres.cleanup.publication_kept`,
+  with the reason and the statement that drops it by hand. **A kept slot retains WAL**:
+  check for these warnings after deleting a source, and drop the slot once you know
+  nothing uses it. Slots of sources deleted before they ever ran on v0.28.5, slots on
+  Postgres 13 or a standby, and publications created before v0.28.5 are always kept.
+- A kept publication is not inert: a source created later with the same
+  `logrepl.publicationName` uses it as it is. Since v0.28.5 a source refuses to start
+  when its publication exists and does not publish every configured table, or does not
+  publish INSERT, UPDATE and DELETE, with `postgres.source.publication_mismatch` (#511):
+  Postgres would stream nothing of those tables and the source would see no change,
+  with no error. A publication that publishes more tables than configured (a superset,
+  `FOR ALL TABLES`, `FOR TABLES IN SCHEMA`) is accepted, as before. Row filters and column
+  lists on a publication you created are honoured as your choice: the connector does not
+  check them, and Postgres streams only the rows and columns they select.
+
+Two residual risks of the owner tag, accepted by the maintainers for v0.28.5:
+
+- **Same connector ID in two Conduit instances.** The tag is derived from the Conduit
+  connector ID, and a pipeline provisioned from a config file has a deterministic ID
+  (`<pipeline>:<connector>`). Two Conduit instances that run the same pipeline file
+  against one database with the same slot name compute the same tag, so the second
+  instance's first start takes over the first instance's stopped slot, and either
+  instance's delete can drop it. The other instance's next restart is then refused (the
+  slot identity check, #442), so it is not silent, but changes are consumed by the wrong
+  instance. Give each instance its own `logrepl.slotName` and `logrepl.publicationName`.
+- **Forged owner tags.** The tag is a hash of the connector ID, not a secret, and it is
+  not authenticated. Any role that can call `pg_logical_emit_message` (Postgres grants it
+  to `PUBLIC`) and knows or guesses another connector's ID can write a message that names
+  that connector as the slot's owner, so that connector's delete drops the slot. The role
+  needs no `REPLICATION` attribute. Mitigation: revoke the function from `PUBLIC` and grant
+  it only to the connector's role. The signatures differ by version (checked on 13.x,
+  14.x, 16.16, 17.5 and 18.7):
+
+  ```sql
+  -- Postgres 13 to 16
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, bytea) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) TO <connector role>;
+  -- Postgres 17 and later
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, bytea, boolean) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) TO <connector role>;
+  ```
+
+  The connector writes only the `text` variant; a superuser keeps both. It logs
+  `postgres.source.slot_beacon_public` at start while `PUBLIC` can still call it. A
+  forged message can also make a slot unprovable (its delete then keeps it, and a fresh
+  start refuses it); that direction fails closed.
 
 **Resuming after the replication slot was lost**
 
@@ -1290,12 +1469,39 @@ copied to a standby before Postgres 17, or without `failover=true`). The connect
 does not carry on from there. It refuses to start with the error code
 `postgres.source.slot_wal_gap`, which names the slot, the position the pipeline
 stopped at and the WAL position a new slot would start at. The same applies to a
-position saved during an initial snapshot. A pipeline with no position (a fresh
-start) creates its slot as usual.
+position saved during an initial snapshot.
+
+A pipeline with no position creates its slot only on the connector's **first start**.
+Conduit saves a position only when a record is acknowledged, so a pipeline that stopped
+before its first acknowledgement (a destination that failed from the start, a crash, a
+deploy) restarts with no position, on the slot its first start created. Since v0.28.5, if
+that slot is gone, the source refuses to start with `postgres.source.start_position_lost`
+(path `logrepl.slotName`) instead of creating a new slot at the current WAL: that would
+skip everything the first run read but did not deliver and every change made while no slot
+existed, and a snapshot would not bring back rows deleted in the meantime. The source tells
+a first start from a restart by Conduit's lifecycle call: Conduit calls the connector's
+`LifecycleOnCreated` once, before a new connector's first start, and not on a restart.
+To continue, recreate the source connector (for a pipeline config file, give the connector
+a new `id`), which starts it as new and accepts that changes since the first start may be
+missing; or, if `logrepl.slotName` was changed, set it back. The refusal also covers a
+first start that failed before it created the slot (a wrong table, a publication
+mismatch), which lost nothing: the source cannot tell the two apart, so recreate the
+connector after fixing the cause. A host that opens the source without the lifecycle call
+(an embedder using the SDK directly, or a Conduit version without lifecycle events) must
+call `LifecycleOnCreated` before a new source's first `Open`, or every such start whose slot
+does not exist yet is refused.
+
+While a source streams, a slot dropped under it (dropping an active slot terminates its
+connection first) stops the read with `postgres.source.slot_lost`, and the restart is
+refused as above. A slot dropped and created again under the same name while the source
+streams stops the read with `postgres.source.slot_replaced`.
 
 To recover, first check that `logrepl.slotName` is the name the pipeline has
 always used. Then re-snapshot: stop the pipeline, delete the source connector and
-create it again so it has no position. With `snapshotMode: initial` every table is
+create it again so it has no position. If the slot is still there after the delete (a
+`postgres.cleanup.slot_kept` warning, or `logrepl.autoCleanup: false`), drop it first or
+give the new connector its own `logrepl.slotName`: a new connector does not take over a
+slot it did not create. With `snapshotMode: initial` every table is
 read again and every row is delivered again, so the destination must tolerate
 duplicates (an upsert or keyed destination does).
 
@@ -1368,8 +1574,9 @@ What it needs and what it costs:
   a replaced slot is refused. Treat the position store as sensitive. A beacon holds no
   row data and no configuration.
 - Hardening: `pg_logical_emit_message` lets any role that can connect write messages into
-  the WAL. Consider `REVOKE EXECUTE ON FUNCTION <signature above> FROM PUBLIC` together
-  with the `GRANT` to the connector's role; the connector logs
+  the WAL, including forged slot owner tags (see "Forged owner tags" above). Revoke both
+  variants from `PUBLIC` (the `text` and the `bytea` one, with the statements above for
+  your version) together with the `GRANT` to the connector's role; the connector logs
   `postgres.source.slot_beacon_public` at start while PUBLIC still has it.
 - **Who can read the key.** Records carry their positions, Conduit hands them to
   destinations, and its API returns the source's position (`sourceState.position`). So
@@ -1464,7 +1671,9 @@ slot was advanced to, and the first start after a promotion can be refused with
 `postgres.source.slot_replaced` (no data is lost; check the slot and start once with
 `logrepl.allowWALGap: true`). After a promotion, set `synchronized_standby_slots` on
 the new primary to slots that exist there: decoding a failover slot waits for every
-slot it names.
+slot it names. The connector does not create failover slots, so a `failover = true`
+slot is created by hand before the pipeline's first start, and that start needs
+`logrepl.allowSlotTakeover: true` once (see [One slot per source](#one-slot-per-source)).
 
 After a `pg_upgrade`: the new cluster can have another system identifier, and the
 migrated slot is a new slot, so the start is refused with
@@ -1529,9 +1738,18 @@ no position, with `snapshotMode: initial`. In a pipeline config file, editing th
 connector's settings is an update that keeps the position: remove the connector from the
 file, or give it a new `id`. Every row is delivered again, so the
 destination must tolerate duplicates (an upsert or keyed destination does). With
-`logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
-slot and publication and the new connector creates them. With `false` they stay, and the
-new connector reuses them.
+`logrepl.autoCleanup: true` (the default), deleting the connector drops the replication
+slot and publication it created, when it can prove it created them, and the new connector
+creates them. With `false`, or for a slot the delete cannot prove the connector created (it
+logs `postgres.cleanup.slot_kept`), they stay, and the new connector refuses the old slot
+with `postgres.source.slot_owned_elsewhere`: drop it first, or give the new connector its own
+`logrepl.slotName`. A publication is also kept while any logical replication slot remains
+in the database, and always when it was created before v0.28.5 (it logs
+`postgres.cleanup.publication_kept`). If the kept publication does not publish every table
+the new connector is configured with (the usual reason to re-snapshot is an added table), the
+new connector refuses to start with `postgres.source.publication_mismatch`: add the tables
+(`ALTER PUBLICATION <name> ADD TABLE <table>`), drop the publication, or give the new
+connector its own `logrepl.publicationName`.
 
 **Table Names and `opencdc.collection`**
 
@@ -1582,34 +1800,88 @@ covers only the configured tables.
 
 **Key Handling**
 
-The connector will automatically look up the primary key column for the specified tables
+The connector will automatically look up the primary key column(s) for the specified tables
 and use them as the key value. If that can't be determined, the connector will return
 an error.
 
-The table's `REPLICA IDENTITY` must carry the primary key in deletes. `DEFAULT` and
-`FULL` always do. `USING INDEX` does only if the index includes the primary-key
-column; otherwise Postgres sends deletes without the key, and they cannot be applied
-downstream. The source refuses to open on such a table with the error code
-`postgres.replica_identity.excludes_key`. Fix it with
-`ALTER TABLE <table> REPLICA IDENTITY FULL`, or use a unique index that includes the
-primary key.
+A single-column primary key gives a record key with that one field, as it always did.
+A **composite primary key** (more than one column) gives a record key with one field per
+key column. The key is structured data, so its fields are listed by name, not in key
+order; the order of the key columns (`pg_index.indkey`, the order of the `PRIMARY KEY (...)`
+clause) is what the snapshot pages by and what the position records. Only the key columns
+count: the `INCLUDE` columns of a primary key are not part of the key. The Postgres
+destination already upserts and deletes on every key column, so a composite table needs
+no destination setting.
+
+- **Snapshot.** A composite key is read in key order with a row comparison
+  (`(a, b) > (last_a, last_b) ORDER BY a, b`), which Postgres evaluates and serves from the
+  primary key index. The snapshot of a composite key supports `smallint`, `integer` and
+  `bigint` columns, like a single-column key. A table with another type in its primary key
+  stops the start with `postgres.snapshot.composite_key_type_unsupported` while a snapshot
+  would run; set `snapshotMode: never` for change data capture only, which works for any
+  key types.
+- **Replica identity.** The table's `REPLICA IDENTITY` must carry every primary-key
+  column in deletes. `DEFAULT` and `FULL` always do. `USING INDEX` does only if the index
+  includes every key column; otherwise Postgres sends deletes without the missing columns,
+  and they cannot be applied downstream. The source refuses to open on such a table with
+  the error code `postgres.replica_identity.excludes_key`, which names the missing
+  columns. Fix it with `ALTER TABLE <table> REPLICA IDENTITY FULL`, or use a unique index
+  that includes the primary key.
+- **A primary key that changes.** Every position records each table's key columns and
+  the primary key constraint. A start from a position written with another primary key is
+  refused with `postgres.source.primary_key_changed`, and a primary key that changes while
+  the pipeline runs stops it before any record under the new shape is emitted. Dropping and
+  adding the same primary key counts. See "Primary Key Changed" below.
+- **An update that changes a key column** (of a single-column or a composite key) is two
+  records, from v0.28.4 on ([#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553)):
+  a `delete` of the old key, then a `create` of the new key. The delete is the one a `DELETE`
+  of the old row would give (its `Before` is the old row under `REPLICA IDENTITY FULL`); the
+  create carries the new row. Any destination that applies records by key, this connector's
+  destination included, then ends with the source's rows; no destination needs to read
+  connector metadata. The Debezium output is unchanged (one record, which the Debezium
+  processor writes as delete, tombstone and create).
+  - **Positions.** The create has the change's own position. The delete's position carries
+    the change key just below it and `key_change_delete: true`, so a restart after only the
+    delete was acknowledged delivers the create, and nothing else of the change. A restart
+    whose first change is not that key change stops with
+    `postgres.source.key_change_resume_mismatch`.
+  - **What still stops the source.** `postgres.source.key_change_unsupported`: a
+    `DEFERRABLE` primary key, an unchanged TOASTed column the new row lacks
+    ([#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530)), or a key
+    type outside integer, `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp,
+    `interval`, enum types and domains over them (a float or array key). See "Update That
+    Changes a Primary Key".
+  - **Records from v0.27.0 to v0.28.3** are one `update` with the old key in the metadata
+    fields `postgres.key.old` and `postgres.key.check`. The Postgres destination still
+    applies them as before: it checks that the record's Key is the key the check was made
+    for (`postgres.destination.old_key_mismatch`) and that the key column types match
+    (`postgres.destination.old_key_type_mismatch`), then deletes the row under the old key
+    and upserts the new one in one transaction. Other destinations keep the old row for those
+    records.
+  - **Transactions at the destination.** The Postgres destination writes the delete and the
+    create in one transaction when they are in one batch, which is the usual case. When a
+    batch ends between them, the row is absent until the next batch commits.
+  - **Rollback** to v0.28.2 or v0.28.3 from a position at such a delete delivers that key change again
+    as one update: a duplicate, never a gap. Key changes after it are emitted the old way.
+- **Partitioned tables.** A leaf partition's rows arrive under the leaf's own name and
+  carry an empty key; see Limitations.
 
 **Before Image of Updates and Deletes**
 
 `Payload.Before` is set only when Postgres sends the whole old row, which it does
 under `REPLICA IDENTITY FULL`. Under `DEFAULT` and `USING INDEX`, Postgres sends only
 the identity columns of the old row, so deletes and key-changing updates carry no
-`Before`. The deleted row's key is in the record `Key`. A key-changing update carries
-the new key in `Key`; the old key is not carried. If you need the old row or the old
-key, set `REPLICA IDENTITY FULL` on the table.
+`Before`. The deleted row's key is in the record `Key`. A key-changing update is a
+`delete` of the old key and a `create` of the new key; the delete carries the old row as
+`Before` only under `REPLICA IDENTITY FULL`. If you need the old row, set
+`REPLICA IDENTITY FULL` on the table.
 
-:warning: The Postgres destination does not delete the old row when a primary key
-changes. It upserts on the new key, so a primary-key-changing `UPDATE` leaves the row
-under its old key in the destination next to the new one. This happens with or without
-Avro and under `REPLICA IDENTITY FULL` as well. It is a known destination bug
-([#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)). Until it
-is fixed, avoid changing primary keys on tables replicated to Postgres, or reconcile
-the old rows by hand.
+A primary-key-changing `UPDATE` is delivered as a delete of the old key and a create of the
+new key, so every destination that applies records by key removes the old row (v0.27.0 to
+v0.28.3 sent one update with the old key in `postgres.key.old`, which only the Postgres
+destination read, [#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553);
+before v0.27.0 even the Postgres destination kept the old row,
+[#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)).
 
 **Delete With a Missing Key**
 
@@ -1700,14 +1972,120 @@ sends the delete without the key. Check with
    Advancing to `<c>` is what skips the transaction. Advancing to the change LSN
    (`<a>`) or to the commit LSN `<b>` itself does not: Postgres replays the transaction
    and the pipeline fails on the same delete.
-6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
-   so the connector can refuse it with `postgres.source.slot_replaced` (see "Resuming
-   on a replication slot that was replaced"). If it does, start it once with
-   `logrepl.allowWALGap: true`, and remove the setting after a record has been delivered.
+6. Start the pipeline. The advance moved the slot past the pipeline's saved position, so the
+   connector refuses it once with `postgres.source.slot_replaced` (see "Resuming on a
+   replication slot that was replaced"): a slot past the position with nothing to prove the
+   skipped changes were delivered is what that guard exists to stop, and an advance is exactly
+   that. The way past it is one start under `logrepl.allowWALGap: true`, which accepts more than
+   the skip you mean. For the whole start it also accepts a **missing slot** (created at the
+   current WAL, so everything since is skipped), a **replaced or unprovable slot**, a **slot
+   moved between the identity check and the start of the stream**, and a **changed WAL
+   history** (a server restored from a backup). Each is a gap accepted with only a warning. So:
+   - **Before the start**, check that the slot is exactly where you put it. `ok` must be `t`
+     (`<c>` is the same literal as in step 5); if it is not, do not start:
+
+     ```sql
+     SELECT confirmed_flush_lsn = '<c>'::pg_lsn AS ok, confirmed_flush_lsn
+     FROM pg_replication_slots WHERE slot_name = '<slot name>';
+     ```
+
+   - Start the pipeline with `logrepl.allowWALGap: true`.
+   - **Remove the setting as soon as the first record is acked.** Do not leave it on.
+
+   Skipping the transaction is your decision, taken in step 4. A narrower opt-in, which would
+   accept a slot advanced to exactly one LSN you type and keep every other guard, is tracked in
+   [#531](https://github.com/ConduitIO/conduit-connector-postgres/issues/531).
 
 **Skipping the transaction skips that change, and it skips the whole transaction,
 including its other changes to captured tables.** Skipping data is your decision and the
 connector cannot check it for you.
+
+**Primary Key Changed**
+
+**Symptom.** The pipeline stops, at start or while running, with
+`postgres.source.primary_key_changed`, and keeps stopping after restarts. The message
+names the table and the key it expects.
+
+**Diagnosis.** The primary key of a captured table is not the one the pipeline's saved
+position (or the running pipeline) was started with: a column was added, dropped or
+reordered, a single-column key became composite or the other way round, or the primary
+key was dropped and added again, which counts even with the same columns (and a change
+that was reverted counts too). Check with
+`SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '<table>'::regclass AND contype = 'p'`.
+Records keyed by other columns cannot be applied downstream, and two rows can collide on
+the old key (the destination merges them), so the connector does not continue.
+
+**Remediation.** A primary key change always means a **re-snapshot** of the table: start
+a new pipeline (a new position), or reset the position. A pipeline that lags can halt
+before it has emitted the valid records ahead of the change, so there is no safe place in
+the old position to resume from; the destination upserts, so re-delivery is idempotent.
+Rebuild the destination table for the new key first when the key's shape changed.
+
+One more case: a composite table on a position written before key columns were recorded
+(by v0.26.0 or earlier, or by v0.26.0 after a rollback) is refused once, because the
+position cannot say whether the table was single-column then. If the table is new to the
+pipeline, or its destination was rebuilt for the composite key, remove it from `tables`
+for one start and add it back. **That does not re-snapshot the table on a CDC position,
+and its records change key shape from then on.** If it was single-column, re-snapshot as
+above.
+
+**Update That Changes a Primary Key**
+
+**Symptom.** The pipeline stops, and keeps stopping after restarts, with
+`postgres.source.key_change_unsupported: an update on table "<table>" (WAL LSN <a>, in the
+transaction that commits at LSN <b>) changed a column of its primary key ..., and its old key
+cannot be carried: <reason>`. The replication slot retains WAL while it is stuck.
+
+**Diagnosis.** An `UPDATE` changed a primary-key column. Normally that is delivered as a
+delete of the old key and a create of the new one. The source stops
+only where the old key cannot be carried, and the error says which: the primary key is
+`DEFERRABLE` (its rows are only unique when the statement ends, so `UPDATE t SET id = id + 1`
+passes through keys that are still taken and cannot be applied one record at a time), the key
+column is a float or an array, or the new row lacks a value (an unchanged TOASTed column, which
+only `REPLICA IDENTITY FULL` sends in full;
+[#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530)). An update that
+leaves the key alone never stops the source, whatever the replica identity sends.
+
+**Remediation.** The change is in the WAL and replays on every restart, so it has to be
+skipped, after its effect is applied by hand.
+
+1. Stop the pipeline. Postgres refuses to read or advance a slot while a connection uses
+   it.
+2. Read the stuck transaction as in "Delete With a Missing Key", step 3 (`<c>` is the
+   commit LSN `<b>` from the error plus one, which the error prints). The `U` row of the
+   WAL LSN `<a>` carries the new row and, in a `K` or `O` tuple, the old key.
+3. **In the destination, delete the row under the old key and upsert the row under the
+   new key** (the old key is the key columns of the `K` or `O` tuple, the new row is the
+   new tuple).
+4. Reconcile the rest of the transaction and the changes before it that the destination
+   may not have, exactly as in "Delete With a Missing Key", step 4: skipping the transaction
+   skips all of it.
+5. Skip the transaction with `SELECT pg_replication_slot_advance('<slot name>', '<c>');`
+   (Postgres 11 or later; Postgres 10: see "Delete With a Missing Key", step 5). Advancing
+   to `<a>` or `<b>` does not skip it.
+6. Start the pipeline. The advance moved the slot past the pipeline's saved position, so the
+   connector refuses it once with `postgres.source.slot_replaced` (see "Resuming on a
+   replication slot that was replaced"): a slot past the position with nothing to prove the
+   skipped changes were delivered is what that guard exists to stop, and an advance is exactly
+   that. The way past it is one start under `logrepl.allowWALGap: true`, which accepts more than
+   the skip you mean. For the whole start it also accepts a **missing slot** (created at the
+   current WAL, so everything since is skipped), a **replaced or unprovable slot**, a **slot
+   moved between the identity check and the start of the stream**, and a **changed WAL
+   history** (a server restored from a backup). Each is a gap accepted with only a warning. So:
+   - **Before the start**, check that the slot is exactly where you put it. `ok` must be `t`
+     (`<c>` is the same literal as in step 5); if it is not, do not start:
+
+     ```sql
+     SELECT confirmed_flush_lsn = '<c>'::pg_lsn AS ok, confirmed_flush_lsn
+     FROM pg_replication_slots WHERE slot_name = '<slot name>';
+     ```
+
+   - Start the pipeline with `logrepl.allowWALGap: true`.
+   - **Remove the setting as soon as the first record is acked.** Do not leave it on.
+
+   Skipping the transaction is your decision, taken in step 4. A narrower opt-in, which would
+   accept a slot advanced to exactly one LSN you type and keep every other guard, is tracked in
+   [#531](https://github.com/ConduitIO/conduit-connector-postgres/issues/531).
 
 **Unchanged TOASTed Columns**
 
@@ -1831,6 +2209,20 @@ are emitted as the Postgres text of the array.
 If the source halts with `postgres.source.temporal_not_representable`, set
 `logrepl.withAvroSchema` to `false`. Removing the row does not help a change that is
 already in the WAL, because it is read again after every restart.
+
+**Float Columns and `extra_float_digits`**
+
+`real` (`float4`) and `double precision` (`float8`) values are exact in every record. Postgres
+writes a float as text with 6 (`float4`) or 15 (`float8`) digits when `extra_float_digits` is 0,
+which Supabase's image and some roles, databases and poolers set, and that text is not the stored
+value (`3.4028235e+38` becomes `3.40282e+38`). Change data capture always reads that text, and the
+snapshot does when the URL sets `default_query_exec_mode=simple_protocol`. So the connector starts
+every connection with `extra_float_digits=3`, overriding the server, database, role and a value in
+the URL, and reads the setting back. If the session still reports another value (a pooler that
+drops the startup parameter and swallows `SET`), the connection is refused with
+`postgres.source.float_digits_unpinned` instead of delivering rounded values, and a snapshot with
+text results checks the setting again inside its transaction. Connect to Postgres directly, or
+through a session-mode pooler, or run `ALTER ROLE <role> SET extra_float_digits = 3`.
 
 **json and jsonb Columns**
 
@@ -2198,6 +2590,12 @@ What this version does:
 
 **Limitations**
 
+- **Partitioned tables: a leaf partition's rows carry an empty key.** pgoutput reports
+  a row under the leaf partition's own name, which is not a configured table, so no key
+  is resolved for it and `requireDeleteKey` does not apply to it. This is not changed by
+  composite key support (the key and primary-key checks of the Relation message do not run
+  for a relation the connector has no key for). Tracked in
+  [#528](https://github.com/ConduitIO/conduit-connector-postgres/issues/528).
 - **`TRUNCATE` stops the source.** OpenCDC has no truncate operation and the
   Debezium mode emits no truncate event, so a `TRUNCATE` cannot be delivered, and
   skipping it would leave the removed rows in the destination. Since v0.25.2 the
@@ -2339,8 +2737,16 @@ because any processor or upstream system can set it.
 - A record shaped like a marker (no key, no payload) without a marker's position
   stops the pipeline with `postgres.destination.drift_marker_unverified`. Nothing
   in that batch is written or acknowledged.
-- A proven marker that a processor added a key or fields to is still skipped as
-  a marker, with a WARN that names the added fields.
+- A proven marker that a processor added a key or a payload to stops the pipeline
+  with `postgres.destination.drift_marker_modified`. Nothing in that batch is
+  written or acknowledged. The error names the added fields (not their values):
+  skipping the marker would drop what the processor produced, and writing it
+  would insert a wrong row. Give the processor a condition that skips drift
+  markers, `condition: '{{ ne (index .Metadata "postgres.schema.drift") "true" }}'`,
+  or, if the marker was meant to become a row, fix the processor. A processor
+  that only adds metadata to a marker, or changes its operation without adding
+  data, leaves it a marker: it is skipped and acknowledged (the operation change
+  with a WARN).
 
 A marker loses its position when it passes through another system, such as Kafka
 or a file, because records read from there carry that system's position. In a
@@ -2407,7 +2813,7 @@ there. `describe_exec` was tested with PgBouncer 1.26 in both settings.
 
 **Numeric columns**
 
-Decimal values (`big.Rat`) are sent to Postgres as exact decimal strings, and
+Decimal values (`big.Rat`) are sent to Postgres as exact decimals, and
 Postgres applies the column's precision and scale itself when it stores the
 value. The destination never reads or caches a column's scale, so an
 `ALTER TABLE ... ALTER COLUMN ... TYPE numeric(p,s)` takes effect on the next
@@ -2425,34 +2831,35 @@ numeric column. Postgres allows a column scale of at most 1000, so the
 truncation never changes the result of the column's rounding. An unconstrained
 `numeric` column stores all 1001 digits.
 
-The destination no longer checks that the target column is numeric. The general
-rule: any column whose text input accepts the decimal string stores it.
-Postgres converts the string, and the examples below were checked on
-Postgres 17.5:
+A decimal is bound by the type of the column it is written to. With the default
+`describe_exec` and the caching modes that is the type Postgres describes for
+the statement's parameter; with `exec` and `simple_protocol`, which describe none,
+the destination reads the column types from the catalog before each batch that
+carries a decimal, and re-reads them when the table's schema changes. A domain is
+taken as its base type. These column types take a decimal:
 
-- `integer`, `smallint`, `bigint`: stored if the value is whole. A fractional
-  value is rejected, also on a destination that was already running when the
-  column was changed to an integer type (see "Column type changes on a running
-  pipeline").
-- `real`, `float8`: stored as the nearest binary float.
-- `money`: rounded to the locale's fraction digits (1/3 is stored as `$0.33`).
-- `oid`: stored if the value is a whole number (7 is stored as `7`).
-- `text`: stored as the decimal string. `varchar(n)` and `char(n)`: rejected
-  with 22001 if the string is longer than `n`.
-- `boolean`: 1 is stored as `true` and 0 as `false`; other values are rejected.
-- `date`: 20261012 is stored as `2026-10-12`.
-- `timestamp`: 20261012 is stored as `2026-10-12 00:00:00`.
-- `timestamptz`: 20261012 is stored as `2026-10-12 00:00:00+00` (session time
-  zone UTC).
-- `interval`: 12345 is stored as `03:25:45`.
-- `json`, `jsonb`: 1/4 is stored as the JSON number `0.25`.
-- `bytea`: 5/2 is stored as `\x322e35`, the ASCII bytes of `2.5`.
-- `bit(n)`: stored if the decimal string is exactly `n` binary digits (101 is
-  stored as `101` in a `bit(3)`).
-- `time`, `inet`: rejected.
+- `numeric`: stored with the column's precision and scale, as above.
+- `smallint`, `integer`, `bigint`: only a whole number in range. A fraction is
+  refused with `postgres.destination.value_not_representable`, never truncated.
+- `real`, `double precision`: only a value the float holds unchanged, which is
+  a value that reads back as the same decimal text (0.1 and 2.5 qualify, 1/3
+  and 16777217 in a `real` do not). Anything else is refused with
+  `postgres.destination.value_not_representable`.
+- `text`, `varchar(n)`, `char(n)`: the exact decimal text. A decimal without a
+  finite expansion (1/3) is refused with
+  `postgres.destination.value_not_representable` instead of being truncated;
+  a value longer than `n` is rejected by Postgres.
+- `oid`: a whole number from 0 to 4294967295.
 
-Every accepted conversion to a non-numeric type is a silent coercion if the
-schema maps a numeric field to the wrong column, so check the mapping.
+Every other column type is refused with `postgres.destination.numeric_column_type`:
+`boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `bytea`,
+`money`, `json`, `jsonb`, `xml`, `bit`, `inet`, enums and the rest. The error names
+the column and its type, and nothing in the batch is written or acknowledged.
+Fix the column's type, or convert the field before the destination, for example
+with a processor. A decimal is also refused when the column's type cannot be
+resolved (a column that does not exist). Earlier versions stored these silently
+(`1` in a boolean column became `true`, `20261012` in a date column became a
+date, `5/2` in a `bytea` column became the bytes of `2.5`).
 
 Author: Meroxa, Inc.
 
@@ -2479,10 +2886,12 @@ Author: Meroxa, Inc.
 | `debezium.unavailable.value.placeholder` | string | __debezium_unavailable_value | no | UnavailableValuePlaceholder is Debezium's unavailable.value.placeholder, written for unchanged TOAST values. |  |
 | `debezium.version` | string |  | no | Version is the source.version value. Empty means the release the output was verified against for the compat level (2.7.4.Final for 2.6, 3.7.0.Final for 3.5). Set it by hand to the Debezium version that produced the offset; no Conduit command sets it. |  |
 | `json.invalidUTF8` | string | base64 | no | JSONInvalidUTF8 is what the source does with a json or jsonb value (or an element of a json[] or jsonb[]) whose text is not valid UTF-8, which only a database with server_encoding SQL_ASCII can hold:   - "base64" (default): the field holds the standard base64 (RFC 4648,     padded) of the value's bytes, and the record's metadata     postgres.json.raw_bytes (postgres.json.raw_bytes.before for     Before) lists the column as a JSON array of column names, for     example ["doc"]. For an array column every non-NULL element is     base64. Nothing is replaced, dropped or skipped. A consumer that     does not read that metadata reads the base64 text as if it were     the JSON value; set "halt" to fail closed instead.   - "halt": the source stops with the error postgres.source.json_not_utf8. Valid text is emitted unchanged either way. | inclusion(base64,halt) |
+| `logrepl.allowPublicationFilters` | bool | false | no | LogreplAllowPublicationFilters lets the source stream from a publication that has a row filter (`FOR TABLE t WHERE ...`) or a column list (`FOR TABLE t (a, b)`) on a configured table (Postgres 15+). Postgres then leaves out the rows the filter rejects and the columns not listed, before the source sees them and with no error, so the start is refused by default with `postgres.source.publication_filtered`. Set this only if the publication filters on purpose and the destination must not get those rows or columns (DATA LOSS otherwise: they are never delivered); every start then logs a warning naming the filtered tables. |  |
+| `logrepl.allowSlotTakeover` | bool | false | no | LogreplAllowSlotTakeover lets a source with no saved position (a new connector, or one that never saved a position) use a replication slot that already exists although it cannot prove it created that slot. Two sources on the same slot consume each other's changes, and deleting one drops the slot the other depends on, so this is refused by default with the error `postgres.source.slot_owned_elsewhere`: most often a second source on the same database that kept the default `logrepl.slotName`. Give each source its own `logrepl.slotName` and `logrepl.publicationName` instead. Set this only to take over a slot on purpose (DATA LOSS for any other source or client still using it: it loses the changes this source consumes), and remove it after the first start: from then on the slot carries this connector's owner mark. It can also lose changes this source has not read yet: if this source ran before on a slot of this name and that slot was replaced, the takeover adopts the replacement, and the changes the old slot held that were never delivered are lost. Set it only when you accept that. |  |
 | `logrepl.allowTruncateSkip` | bool | false | no | LogreplAllowTruncateSkip lets the logical replication source skip a TRUNCATE. OpenCDC has no truncate operation (and the Debezium mode does not emit truncate events), so a TRUNCATE cannot be delivered, and the rows it removed would stay in the destination. Leave it false (the default) and the source stops at the first TRUNCATE of a captured table with `postgres.source.truncate_refused`, before acknowledging anything past it, and refuses to start on a publication that does not publish TRUNCATE with `postgres.source.publication_skips_truncate`, because Postgres would then drop them without the source ever seeing them. Setting it skips every TRUNCATE with a warning that names the tables (DATA LOSS: the destination keeps the truncated rows; repair it another way, for example by re-snapshotting). It applies to both output modes. |  |
 | `logrepl.allowUnverifiedSlot` | bool | false | no | LogreplAllowUnverifiedSlot lets the connector resume from a saved position on a replication slot that is past that position when nothing can prove the slot is the pipeline's own: on Postgres 13, or a standby, which cannot carry the connector's slot identity beacons (refused otherwise with `postgres.source.slot_identity_unverifiable`), and for a position written by a connector version before v0.17.5, which carries no slot identity (refused otherwise with `postgres.source.slot_identity_unverified`). A slot another client advanced or replaced looks the same as the pipeline's own there. Setting it accepts the slot with a warning on every start where it is past the position; if another client did move it, the changes in between are skipped and never delivered (DATA LOSS). Set it once after upgrading from a version that accepted such slots, or to resume from a snapshot position, and remove it after the first change was delivered. |  |
 | `logrepl.allowWALGap` | bool | false | no | LogreplAllowWALGap lets the connector resume from a saved position when the replication slot no longer exists and has to be created again, or when the slot that exists is not the one the position was taken from (it was dropped and created again under the same name, or another client advanced it). Such a slot starts after the saved position, so every change in between is skipped and never delivered: this setting accepts that DATA LOSS. Leave it false (the default) and the connector refuses to start with the error `postgres.source.slot_wal_gap` or `postgres.source.slot_replaced` instead. Use it only after deciding that the destination can be repaired some other way, and remove it after a record has been delivered (until a position with the new slot key is saved, a restart from the old position is refused again). |  |
-| `logrepl.autoCleanup` | bool | true | no | LogreplAutoCleanup determines if the replication slot and publication should be removed when the connector is deleted. |  |
+| `logrepl.autoCleanup` | bool | true | no | LogreplAutoCleanup determines if the replication slot and publication should be removed when the connector is deleted. Either is removed only if this connector created it (it carries this connector's owner mark, written since v0.28.5), and the publication only if no other logical replication slot remains in the database; anything else is kept and logged with `postgres.cleanup.slot_kept` or `postgres.cleanup.publication_kept`. Another backend that streams from the slot is never terminated. |  |
 | `logrepl.import.debeziumOffset` | string |  | no | LogreplImportDebeziumOffset starts the pipeline from a Debezium Postgres connector's committed offset instead of a snapshot. You set it by hand; no Conduit command writes it into a pipeline config yet. It applies only while the pipeline has no position: the first acknowledged record writes an ordinary position, and from then on the connector ignores the offset and logs a warning. Remove the setting once the import is complete. Configuration is validated before the connector checks for a position, so a config that still sets this value without logrepl.import.debeziumOffset.confirmNoSkippedRecords is refused with `postgres.import.delivery_unconfirmed` even after the import finished; remove the setting, or confirm it. Requires snapshotMode "never" and cdcMode "logrepl", and an existing slot and publication, which import mode never creates. Requires Conduit v0.19.0 or later, which acks a record only after its position is persisted. |  |
 | `logrepl.import.debeziumOffset.confirmNoSkippedRecords` | bool | false | no | LogreplImportDebeziumOffsetConfirmNoSkippedRecords is the operator's attestation that the Debezium connector whose offset logrepl.import.debeziumOffset imports delivered every record up to that offset to Kafka. Without it, a config that sets logrepl.import.debeziumOffset is refused with `postgres.import.delivery_unconfirmed`, on every start, whether or not the pipeline already has a position. Set it to true only if, for the whole time Debezium ran up to the exported offset, its Kafka Connect config had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail`, and producer acks `all` (or `-1`, the same setting) in the connector's `producer.override.acks`, or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and unclean leader election off. Under any other setting Debezium can commit an offset past a record that never reached Kafka, and the import skips that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot read the Kafka Connect config, so it cannot check this itself. |  |
 | `logrepl.publicationName` | string | conduitpub | no | LogreplPublicationName determines the publication name in case the connector uses logical replication to listen to changes (see CDCMode). |  |
@@ -2520,7 +2929,7 @@ Author: Meroxa, Inc.
 | `table` | string | {{ index .Metadata "opencdc.collection" }} | no | Table is used as the target table into which records are inserted. |  |
 | `url` | string |  | yes | URL is the connection string for the Postgres database. With TLS, SCRAM authentication does not use channel binding by default (`channel_binding=disable`); add `channel_binding=require` to the URL to require SCRAM-SHA-256-PLUS. The destination describes every statement before it runs it (`describe_exec`), so a column type change on a running pipeline takes effect on the next write. Set `default_query_exec_mode` (in the URL or in a service file) to `exec`, `simple_protocol`, `cache_statement` or `cache_describe` to override. The cached modes save a round trip per batch and check a per-table schema fingerprint, but they are safe only on a direct connection or behind a pooler that does not share prepared statements between clients. Behind PgBouncer (at any `max_prepared_statements`) or another statement-sharing pooler, keep `describe_exec`: a cached mode can convert values silently after a column type change. | required |
 
-### s3 (v0.14.0)
+### s3 (v0.18.2)
 
 An S3 source and destination plugin for Conduit, written in Go.
 
@@ -2541,6 +2950,35 @@ This connector implements CDC features for S3 by scanning the bucket for changes
 every `pollingPeriod` and detecting any change that happened after a certain
 timestamp. These changes (update, delete, create) are then inserted into a
 buffer that is checked on each Read request.
+
+**Listing mode loses change events, so `Open` refuses it by default.** Listing
+mode (`mode: listing`, the default) misses these with no error:
+
+* **(b)** an object that becomes visible in listings later than `lookbackPeriod`
+  after its `LastModified` (replica lag, a slow PUT, a restore) is never
+  delivered; with `lookbackPeriod: 0` any late-visible object can be missed;
+* **(c)** an identical re-put of an object within the same second is not seen;
+* **(e)** in a versioned bucket, versions written and superseded within one poll
+  are collapsed to the latest;
+* **(f)** an undelete (a removed delete marker) and a permanent delete of the
+  latest version are not emitted.
+
+`Open` refuses listing mode with the error code `s3.source.listing_lossy`, which
+names these limits. Every source runs change capture after its snapshot, so
+this applies to every listing-mode source. Use `mode: notifications` (see
+"Notification mode") for lossless change capture. To keep listing mode and
+accept the loss, set `cdc.allowLossyListing: true`: the source then logs one
+error-level line with the code `s3.source.listing_lossy` naming the limits at
+every `Open`, and runs as before. Tracked in
+[#1183](https://github.com/ConduitIO/conduit-connector-s3/issues/1183) and
+[#1150](https://github.com/ConduitIO/conduit-connector-s3/issues/1150).
+
+**Upgrading a listing pipeline.** After the upgrade, a pipeline that ran in
+listing mode stops at `Open` with `s3.source.listing_lossy`. Either move it to
+`mode: notifications` (which needs a reset to a new snapshot; see "Notification
+mode"), or add `cdc.allowLossyListing: true` to keep exactly the behaviour it had.
+No position format changes. To roll back, remove that setting first: older
+versions do not know it and refuse it as an unknown parameter.
 
 * Bucket versioning must be enabled. Without it a delete is never reported
   and an overwrite is reported as a create, so `Open` refuses an unversioned
@@ -2638,7 +3076,8 @@ The connector goes through two modes.
   with a timestamp in the future, which only an older release could have
   written, is clamped to this machine's clock with a warning.
 
-  Known limits (listing cannot see these, or sees them too late):
+  Known limits (listing cannot see these, or sees them too late; limits b, c,
+  e and f are why `Open` refuses listing mode without `cdc.allowLossyListing`):
   * an upload that takes longer than `lookbackPeriod` to complete would be
     missed when newer objects were seen in the meantime (a multipart upload
     carries its initiation time), so every in-progress multipart upload the
@@ -2656,7 +3095,7 @@ The connector goes through two modes.
     turns this tracking off and loses such uploads, so `Open` refuses it
     with the error code `s3.source.multipart_hold_disabled` unless
     `cdc.allowMissedUploads` is `true` as well;
-  * replica buckets whose replication lag exceeds `lookbackPeriod`;
+  * (b) replica buckets whose replication lag exceeds `lookbackPeriod`;
   * a multipart upload that shares its initiation second with another object
     of the same key (a version already listed, or a second upload) is not
     tracked: it holds the settled cut instead (log code
@@ -2675,17 +3114,17 @@ The connector goes through two modes.
     logs the upload at error level with the code
     `s3.source.stale_upload_ignored` and goes on, and its object can be
     missed silently. Do not set it unless you accept that;
-  * an identical re-put of an object within the same second is not seen as a
-    change;
+  * (c) an identical re-put of an object within the same second is not seen as
+    a change;
   * in an unversioned bucket an overwrite is reported as a create (there is
     no older version to compare with) and a delete is not reported, so the
     source refuses such a bucket at `Open` (error code
     `s3.source.bucket_unversioned`) unless `cdc.allowUnversionedBucket` is
     `true`; see the CDC section above;
-  * in a versioned bucket intermediate versions that appear and are
-    superseded within one poll are not emitted, only the latest; removing a
-    delete marker (undelete) and permanently deleting the latest version are
-    not emitted;
+  * (e) in a versioned bucket intermediate versions that appear and are
+    superseded within one poll are not emitted, only the latest; (f) removing
+    a delete marker (undelete) and permanently deleting the latest version
+    are not emitted;
   * a GetObject that fails for another reason than the object having been
     deleted, for example an object archived to Glacier or Deep Archive,
     stops the source with that error.
@@ -2694,10 +3133,260 @@ The connector goes through two modes.
   snapshot and in CDC. Values of `lookbackPeriod` above 1h log a warning and
   above 24h are rejected.
 
+**Source errors at `Open`**
+
+These stop the source at `Open`, with the code in the error:
+
+- `s3.source.listing_lossy`: the source runs in listing mode (`mode: listing`, the default) without
+  `cdc.allowLossyListing: true`. Listing mode loses change events (limits b, c, e and f in "Change Data Capture").
+  Use `mode: notifications`, or set `cdc.allowLossyListing: true` to accept the loss.
+- `s3.source.multipart_listing_denied`: `cdc.multipartHold` is `true` (the default) and listing in-progress multipart
+  uploads under the prefix was denied. Without that listing an upload that runs longer than `lookbackPeriod` can be
+  missed. Grant `s3:ListBucketMultipartUploads`, or set `cdc.multipartHold: false` together with
+  `cdc.allowMissedUploads: true`, which accepts losing such uploads.
+- `s3.source.position_invalid`: the saved position cannot be parsed (a corrupt or out-of-range value, a key or entry
+  list over its limit). The source never starts from a default in its place. Reset the pipeline's position, which
+  starts over with a snapshot (objects are delivered again).
+- `s3.source.store_unsupported`: the bucket is an S3 Express One Zone directory bucket (name ending `--x-s3`), or the
+  store rejects `ListObjectVersions` (`NotImplemented`, `MethodNotAllowed` or `InvalidRequest`). Change capture needs a
+  versions listing in key order; use a general purpose bucket on AWS S3 or MinIO, the stores the connector is tested
+  against.
+
+**Splitting objects into records (readers)**
+
+By default every object is one record, as it always was. `reader.format` splits an object into records instead, and
+`reader.compression: gzip` decompresses it first:
+
+| `reader.format` | One record per | Payload |
+| --- | --- | --- |
+| `object` (default) | object | the object's bytes (decompressed with `gzip`) |
+| `jsonl` | line holding a JSON value (`\n` or `\r\n`; lines of only spaces and tabs are not records) | the line, byte for byte |
+| `cloudtrail` | element of a CloudTrail log file's top-level `Records` array | the element, byte for byte |
+| `parquet` | row | the row as a JSON object, top-level columns in schema order (see the table below) |
+
+`gzip` works with `object`, `jsonl` and `cloudtrail` (CloudTrail writes `.json.gz`). Concatenated gzip members are one
+stream. `parquet` with `gzip` is refused with `s3.source.config_invalid`: Parquet pages carry their own compression.
+
+**Parquet.** Files are read with Apache Arrow Go (`apache/arrow-go/v18/parquet`, through `pqarrow`), one row group at
+a time. Each row is one record whose payload is a JSON object, raw bytes like the `jsonl` and `cloudtrail` readers'
+records, so every reader's payload is JSON text and each Parquet type has one fixed text encoding that a destination
+or processor reads the same way whatever the source file. Values map without loss:
+
+| Parquet (logical type) | JSON |
+| --- | --- |
+| null, at any level | `null` (an empty string, list or map stays `""`, `[]`) |
+| `BOOLEAN` | `true` / `false` |
+| `INT32`, `INT64`, `INT(8..64, signed)` | number, exact |
+| `INT(8..64, unsigned)` | number, exact (up to 18446744073709551615) |
+| `FLOAT`, `DOUBLE`, `FLOAT16` | number, shortest form that reads back to the same value; NaN and the infinities as `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| `DECIMAL(p, s)` (any physical type) | string with the exact value and `s` digits after the point, `"-1.23"` |
+| `STRING`, `ENUM`, `JSON` | string; a value that is not valid UTF-8 fails the object |
+| `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` without a text type, `INTERVAL` | string, standard base64 |
+| `UUID` | string, `8-4-4-4-12` hex |
+| `DATE` | string, `YYYY-MM-DD` |
+| `TIME(MILLIS/MICROS/NANOS)` | string, `HH:MM:SS` plus 3, 6 or 9 fraction digits (the unit's precision, always written) |
+| `TIMESTAMP(isAdjustedToUTC=true, unit)` | string, `YYYY-MM-DDTHH:MM:SS` plus the unit's fraction digits and `Z` |
+| `TIMESTAMP(isAdjustedToUTC=false, unit)` | the same without `Z` (a local date-time, not an instant) |
+| `INT96` (legacy timestamp) | as `TIMESTAMP(true, NANOS)`; a value outside 1677 to 2262 fails the object |
+| `LIST` | array, items in order |
+| `MAP` | array of `{"key": k, "value": v}` in file order (a map's keys can be non-strings or repeat, which a JSON object cannot hold) |
+| group (struct) | object, fields in schema order |
+
+A date, time or timestamp outside the years 0000 to 9999, a time of day outside 00:00 to 24:00, two fields of one
+group with the same name, nesting deeper than 64 levels, and any other type (an Arrow duration or interval restored
+from a file's stored Arrow schema, a variant or geometry column) fail the object with `s3.reader.parquet_failed`:
+nothing is coerced to fit.
+
+Parquet is checked before it is decoded, and never read in part:
+
+- a row group or column chunk that declares more than `reader.parquet.maxRowGroupBytes` (default 256 MiB, the largest
+  row group Amazon Security Lake accepts) uncompressed, or a page whose header declares more, fails the object before
+  anything is allocated for it; decoding one row group may allocate at most twice the bound, and more fails the object.
+  The bound does not cover Go-heap memory the library allocates outside its allocator, nor the Thrift metadata: the
+  footer is parsed with Thrift's default limits within the footer's length (at most the object's size), and each page
+  header within the library's 4 MiB page-header limit, neither by `reader.parquet.maxRowGroupBytes`;
+- a column chunk in a codec the library does not read (LZO, and LZ4 in the deprecated Hadoop framing) fails the
+  object; UNCOMPRESSED, SNAPPY, GZIP, BROTLI, ZSTD and LZ4_RAW are read;
+- a column chunk that declares fewer values than its row group has rows, or decodes to another number of values than
+  the row group has rows, fails the object (it is never padded with nulls or cut);
+- any decoding error, and any panic inside the library, fails the object.
+
+Every Parquet failure names the row group (or the file's metadata) and the column. A row is one record, so the record
+index is the row number in the file; positions resume after the last acknowledged row, inside a row group too.
+
+A split record's key is `<object key>#<index>`, so records of one object do not collapse on a destination that upserts
+by key. Its metadata adds `s3.key` (the object key), `s3.reader.index` (from 0) and `s3.reader.records` (the number of
+records in the object), next to the object's own metadata. Snapshot records stay `snapshot`; in change capture every
+record of a new object is a `create` and every record of an overwritten one an `update`. A delete is one `delete`
+record with the object key, whatever the reader.
+
+**Stale records downstream.** Because split records are keyed by index, a destination that upserts or deletes by key
+does not see an object's history the way it sees one record per object:
+
+- Deleting an object emits one `delete` record keyed `<object key>`, not `<object key>#<i>`. The records the object's
+  lines or elements were written under stay in such a destination.
+- Overwriting an object with one that holds fewer records emits `update` records for `#0` up to the new count only.
+  The records past it (`#n` and up from the old version) stay.
+
+Nothing is lost; the destination keeps records that no longer exist in the bucket. If that matters, key the records
+by a field of their own payload with a processor, or have the destination's consumers treat `s3.key` and
+`s3.reader.records` as the object's current extent.
+
+**Positions and resume.** Every record of an object except the last carries a position inside the object: the
+object's key, version id and ETag, the record's index, and the position of the object as a whole. The last record
+carries the object's position exactly as the default reader would. So the source moves past an object only once its
+last record is acknowledged, and after a restart it reads the same object version again (by version id, or by ETag in
+an unversioned bucket) and continues after the last acknowledged record, then goes on with the next object. Resuming
+never skips a record and, for records acknowledged before the restart, never delivers them again.
+
+An object is decoded to its end before its first record is emitted. An object that does not decode (a line that is
+not JSON, a truncated gzip stream, a CloudTrail file of another shape, a record larger than `reader.maxRecordBytes`)
+stops the source with `s3.reader.<format>_failed` (`jsonl`, `cloudtrail`, `parquet`, `gzip` or `object`), naming the
+record index, the byte offset where decoding stopped (in the decompressed stream with `gzip`, plus the offset in the
+stored object; for Parquet the offset of the row group, plus the row group and the column) and the object by key hash
+and version id. None of the object's records
+are emitted, and none of a partial object is ever passed on as complete. The source does not skip the object: Conduit
+has no source-side dead-letter queue yet, so the object can only go to a DLQ once the engine supports one. Fix or
+remove the object (a `prefix` that leaves it out, or delete it) and restart the pipeline.
+
+**A bad object makes the pipeline recover and fail in a loop.** Conduit treats a source error as recoverable, and with
+the default `pipelines.error-recovery.max-retries: -1` (infinite) it restarts the pipeline, which reads the same object
+and fails again, indefinitely. The pipeline shows as recovering, not stopped, and the error with its
+`s3.reader.<format>_failed` code is in the log and the pipeline status after each attempt. Nothing is delivered past
+the object, and nothing is lost. To get a pipeline that stays degraded instead, set a finite
+`pipelines.error-recovery.max-retries` (for example 3): after that many restarts within
+`pipelines.error-recovery.max-retries-window` the pipeline degrades and stops. `max-same-record-retries` does not help
+here, because it counts nacks and a source error is not one. The lasting fix is a typed fatal error a connector can
+return, ConduitIO/conduit#3791; until it ships, this applies to every coded stop of this connector, including the
+`s3.reader.*` errors below.
+
+Other errors while reading:
+
+- `s3.reader.object_changed`: the pipeline stopped inside an object, and on restart that object version is deleted or
+  (in an unversioned bucket) overwritten, so its remaining records cannot be read. The source stops instead of skipping
+  them. Restore the version, or reset the pipeline's position (objects are delivered again).
+- `s3.reader.cursor_out_of_range`: the saved position names a record past the end of its object. Reset the pipeline's
+  position.
+- `s3.reader.metadata_conflict`: the object has S3 user metadata named `s3.key`, `s3.reader.index` or
+  `s3.reader.records`, which the reader sets on every record it splits. The source stops instead of overwriting it.
+  Rename that metadata, or use `reader.format: object`.
+
+Changing `reader.format` or `reader.compression` while the pipeline is inside an object delivers that whole object
+again with the new reader (the warning `s3.reader.changed_mid_object`); later objects use the new reader. An object
+with no records (an empty JSON-lines file, an empty `Records` array) produces no record.
+
+After a restart inside an object, the rest of its records take their metadata (content type and S3 user metadata)
+from the fresh read of that object version. User metadata of a version does not change, so this is the same unless the
+store answers differently; `opencdc.readAt` is the time of the new read.
+
+Memory: an object is held in memory while its records are emitted, as before. Every record of an object carries the
+position of the object, so a position costs per record what it costs per object with the default reader, and a
+reader puts many more records in flight: Conduit holds the position of every record in flight until it is
+acknowledged. A change capture position is bounded by the format's hard limit on the early set (16384 entries, which
+is also the most `cdc.maxEarlyObjects` accepts): about 80 + key length + 20 x `cdc.maxEarlyObjects` bytes, plus about
+22 bytes per tracked upload. A cursor adds the key, version id and ETag again.
+
+Worst case at the default settings (`cdc.maxEarlyObjects` 16384, `cdc.maxTrackedUploads` 256, keys of 1 KiB): about
+16384 x 20 + 256 x 22 + 3 x 1024 + 80, roughly 340 KB per record in flight. Multiply by the records in flight:
+1000 records is about 340 MB, 10000 about 3.4 GB. That worst case needs a full early set, which happens only when
+more than 16384 new objects arrive within `lookbackPeriod`; snapshot positions are a few hundred bytes plus the
+tracked uploads. On a busy bucket with objects that hold many records, lower `cdc.maxEarlyObjects` (positions shrink
+by 20 bytes per entry) or bound the records in flight. A reader buffers at most about `reader.maxRecordBytes` of
+decompressed input beyond the record it returns; the Parquet reader holds one decoded row group, bounded by
+`reader.parquet.maxRowGroupBytes`. An object is decoded once to check it and once to emit it, so a Parquet object costs
+two decodes.
+
+Rollback: a position inside an object has a new format (v3). An older connector refuses it at `Open` with
+`s3.source.position_invalid` instead of skipping the rest of the object; positions of an object's last record, and
+every position of the default reader, keep the format older connectors read.
+
+**Notification mode**
+
+`mode: notifications` reads S3 event notifications from SQS and reconciles them against the bucket listing from a
+committed watermark (design: ConduitIO/conduit `docs/design-documents/20261214-security-data-connectors.md`, section
+1b). Its settings are checked before anything runs:
+
+- `notifications.reconcile: none` needs `notifications.allowUnreconciled: true`, because an object whose
+  notification is lost is then never delivered;
+- `notifications.routeCheck: skip` needs reconciliation;
+- `reconcile.producer` is required. Only `other` is accepted today: `cloudtrail`, `vpc-flow-logs` and `logpush` are
+  refused with `s3.reconcile.producer_unverified` until each producer's key layout has been verified against real
+  objects, and `reconcile.prefixTemplate` is allowed only for those.
+
+Reconciliation (on by default) finds the objects whose notification was lost: a purged queue, an expired message, a
+routing change, downtime longer than the queue keeps messages.
+
+- The position holds a watermark W: every object last modified before W has been delivered. Every
+  `reconcile.interval`, a pass lists the prefix and delivers every object version modified from W minus
+  `reconcile.margin` up to the store's clock minus `reconcile.settle` that no record delivered yet. W moves to that
+  target only with the pass's last record, so it is committed only after every record of the pass is acknowledged.
+  A crash mid-pass restarts from the old W and repeats the pass: duplicates, never a skip. Records read for
+  notifications in the meantime carry the last committed W.
+- W never passes the start of a multipart upload still in progress, because S3 stamps the completed object with
+  the upload's start time. An upload in progress longer than `cdc.maxPendingUploadAge` stops the source with
+  `s3.source.upload_past_max_age`, unless `cdc.allowMissedUploads` is set.
+- Each position carries the set of object versions delivered since W minus `reconcile.margin` (about 20 bytes
+  each), so neither a pass nor a duplicate notification delivers one twice. Entries are dropped as W moves. When
+  the set is three quarters of `reconcile.maxTracked`, a pass runs early; if a pass that moved W leaves it full,
+  the source stops with `s3.reconcile.set_limit`.
+- With `reconcile.producer: other`, every pass lists the whole prefix. `Open` refuses a prefix holding more than
+  `reconcile.maxListedObjects` object versions and delete markers, and a pass that finds more stops; both with
+  `s3.reconcile.unbounded_listing`. Use a narrow prefix, or expire noncurrent versions.
+- For a write-time producer with `reconcile.prefixTemplate` (none is verified yet), a pass lists the date prefixes
+  from the date of W minus `reconcile.margin`, less `reconcile.templateTolerance`, to today plus the tolerance, and
+  every notified key whose date is further than the tolerance from its event time, earlier or later, stops the
+  source with `s3.reconcile.template_mismatch`.
+- Deletes are reconciled from delete markers. A permanent delete of a version leaves no marker and is not found by
+  reconciliation.
+
+Intake:
+
+- Notifications are read from `notifications.queueURL` in the configured `notifications.envelope`: `direct` (S3 to
+  SQS, or SNS with raw message delivery), `sns` (SNS's envelope) or `eventbridge`. Keys are URL-decoded for S3 and
+  SNS bodies and taken as they are from EventBridge, which does not encode them. Only `ObjectCreated` and
+  `ObjectRemoved` events name objects to deliver; any other event or a body in another envelope stops the source
+  with `s3.notification.unparseable`, and the message is not deleted.
+- A message is deleted only after every record of every object it names is acknowledged. While its objects are
+  read, its visibility is extended, at most to 12 hours from its first receive (the time already spent counts). A
+  message received again is recognized by its id and not read again. An object that a reader splits into no record
+  counts as handled once read, so a message whose objects are all empty is deleted at once.
+- An old receipt handle can still delete a message, so the source relies on its ack gate and on one consumer per
+  queue: run one pipeline per queue. Each run of the source writes a random run nonce into its positions and
+  deletes a message only on the acknowledgment of a record it emitted itself, so a late acknowledgment of a record
+  from an earlier run never deletes a message the current run has in flight. A notification for an object outside
+  `aws.bucket` and `prefix` means the queue is shared or misrouted: the source stops with
+  `s3.notification.foreign_object` and keeps the message rather than delete another consumer's notification.
+  Route only this source's bucket and prefix to its queue.
+- A notified object version that cannot be read stops the source with `s3.notification.object_missing` (or
+  `s3.notification.object_overwritten` in an unversioned bucket declared immutable). It is never skipped.
+- At `Open`, and every `notifications.verifyInterval`, the queue and routing are checked: a FIFO queue or missing
+  routing for `ObjectCreated` (and `ObjectRemoved`, unless `notifications.objectsImmutable`) under the prefix is
+  `s3.notification.unrouted`; a check that is denied is `s3.notification.route_unverifiable`; a redrive policy whose
+  dead-letter queue is not `notifications.redriveQueueURL` is `s3.notification.queue_redrive`. A pipeline stopped
+  longer than the queue keeps messages logs `s3.notification.retention_exceeded` (with reconciliation) or stops
+  with it (without). The oldest message received above half the retention period logs
+  `s3.notification.retention_at_risk`; that age is a lower bound on the queue's oldest message.
+- `notifications.start: now` skips the objects already in the bucket (a named opt-in); the default runs the
+  snapshot first.
+- Notification mode needs static keys (`aws.accessKeyId`, `aws.secretAccessKey`); with ambient credentials `Open`
+  refuses with `s3.notification.ambient_unsupported`.
+
+Positions of notification mode have a new format (v4). Listing mode refuses one with
+`s3.source.mode_switch_unsupported`; a connector older than this one refuses it with `s3.source.position_invalid`.
+
+**Switching from listing mode requires a reset.** A listing pipeline in change capture cannot switch to
+notification mode in place: `Open` refuses its position with `s3.source.mode_switch_requires_reset`, and a listing
+snapshot in progress with `s3.notification.mode_switch_mid_snapshot`. Reset the pipeline's position; notification
+mode then starts from a new snapshot, and objects already delivered are delivered again. The reason is listing
+mode's gap (see _Change Data Capture (CDC)_ above): an object that becomes visible in a listing more than
+`lookbackPeriod` after its `LastModified` can be missed, and notification mode starting at the listing watermark
+would never deliver it. Decided by DeVaris on 2026-12-15.
+
 **Record Keys**
 
 The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
-is why a record key is the key read from the S3 bucket.
+is why a record key is the key read from the S3 bucket. With a reader that splits
+objects, the key is `<object key>#<index>` (see above).
 
 **Destination**
 
@@ -2734,17 +3423,47 @@ object. The records of a refused write are not acknowledged:
   header (501, or a 400/405 that names it). Set `conditionalWrites: false`;
   keys stay unique by construction.
 
-A store that silently ignores `If-None-Match` writes unconditionally, with
-no warning; the protection then rests on the unique names alone. Tested on
-MinIO; AWS S3 documents support for conditional writes.
+**Open probe.** A store that ignores `If-None-Match` would overwrite silently,
+so at Open the destination writes a probe object
+`<prefix>/.conduit-probe/<uuid>` twice with `If-None-Match: *` and expects
+the second write to be refused with 412. Anything else refuses to open:
+`s3.destination.conditional_writes_ignored` (the second write succeeded;
+the store is named in the error) or `s3.destination.conditional_probe_failed`
+(the probe could not be classified, for example `s3:PutObject` is denied
+under `.conduit-probe/`). The probe is deleted again; if the credentials
+may not delete, Open still succeeds, logs
+`s3.destination.probe_not_deleted` with the key, and the few-byte object
+stays (a lifecycle rule on `.conduit-probe/` removes it; on a versioned
+bucket the probe leaves a noncurrent version and a delete marker; on an
+object-lock bucket the locked probe version stays until its retention ends,
+one per Open). The key shape `<prefix>/.conduit-probe/<uuid-v4>` is
+reserved: the source skips exactly that shape (logged at debug level as
+`s3.source.probe_object_skipped`) and emits every other key, including
+other objects under a directory named `.conduit-probe`. The destination
+never writes that shape, because its object names are
+`<UnixNano>-<writer id>-<counter>.<ext>`, and it refuses with
+`s3.destination.reserved_key` if one ever would. The probe costs
+two PUT requests and one DELETE per Open and is not cached across Opens.
+`conditionalWrites: false` is the opt-out for a store that ignores the
+header; it sends plain PutObjects and turns the probe off, and Open logs
+`s3.destination.conditional_writes_off`. The store then overwrites an
+existing key silently. Keys are unique by construction, so a redelivered
+batch is written as a new object (a duplicate, never a loss); only a key
+collision would overwrite an acknowledged object.
 
 **Formats**
 
 - `json`: one JSON object per line with `Operation`, `Position`, `Payload`,
-  `Key` and `Metadata`; payload and key are JSON strings. A record whose key,
-  payload, position or metadata is not valid UTF-8 is refused with the error
+  `Key` and `Metadata`, and `Before` when the record carries a before image
+  (`Payload.Before`, the old row of an update or delete); payload, before
+  and key are JSON strings. A record whose key, payload, before image,
+  position or metadata is not valid UTF-8 is refused with the error
   `s3.destination.invalid_utf8` instead of being stored with replaced bytes.
-- `parquet`: the same fields as string columns.
+- `parquet`: the same fields as string columns. An object in which any
+  record carries a before image has one more column, `before` (null for
+  records without one); other objects are unchanged. With
+  `format.parquet.typed: true`, the payload is a typed column instead (see
+  below).
 - `bytearray`: the payload bytes of every record, unchanged, each followed
   by `format.bytearray.separator` (default a newline). Structured payloads
   are written as their JSON encoding. A record without a payload (a delete,
@@ -2754,12 +3473,60 @@ MinIO; AWS S3 documents support for conditional writes.
   empty Kafka value cannot be told apart from it and is refused too. The
   separator is not escaped inside payloads: a payload that contains it
   cannot be split back unambiguously (as with Kafka Connect's
-  `ByteArrayFormat`).
+  `ByteArrayFormat`). Bytearray cannot store a before image: a record that
+  carries one is refused with `s3.destination.before_image_unrepresentable`
+  unless `format.allowBeforeImageLoss: true` accepts writing it without its
+  old row. The same applies to `layout: security-lake`.
+
+Up to v0.17.0 no format stored the before image: the old row of every
+update and delete that carried one was dropped without an error (#1030).
 
 `compression` is `none` or `gzip` for `json` and `bytearray` (gzip appends
 `.gz` to the extension and sets the content type to `application/gzip`), and
-`none`, `gzip` (default) or `snappy` for `parquet`, where it is the column
-codec.
+`none`, `gzip` (default), `snappy` or `zstd` for `parquet`, where it is the
+column codec.
+
+**Typed Parquet (`format.parquet.typed`)**
+
+Off by default; the default Parquet output is unchanged (byte for byte, see
+`destination/format/default_parquet_test.go`). With `format.parquet.typed:
+true`, each object has the columns `operation`, `position`, `key` and
+`metadata` as before, and a `payload` column whose type comes from the
+record's payload schema: the `opencdc.payload.schema.subject` and `.version`
+metadata, resolved in Conduit's schema registry. The payload must be decoded
+with its schema, which the SDK does by default
+(`sdk.schema.extract.payload.enabled`). Records with different payload
+schemas go to different objects. A delete has a null payload. An object in
+which any record carries a before image has a `before` column of the same
+type as `payload` (null for records without one); a before image that is
+raw bytes is refused with `s3.destination.parquet_payload_not_structured`.
+
+| Avro | Parquet (Arrow) |
+| --- | --- |
+| `boolean`, `int`, `long` | `bool`, `int32`, `int64` |
+| `float`, `double` | `float32`, `float64`; a JSON number (how connector protocol v3 delivers decimals) only when the column holds it exactly, so `0.1` and `9007199254740993` are refused for `double` |
+| `string`, `enum`, `uuid` | `utf8` |
+| `bytes`, `fixed(n)` | `binary`, `fixed_size_binary(n)` |
+| `decimal(p, s)` | `decimal128(p, s)`, or `decimal256` above precision 38 |
+| `date`, `time-millis`, `time-micros` | `date32`, `time32[ms]`, `time64[us]` |
+| `timestamp-millis/-micros/-nanos` | `timestamp[ms/us/ns, UTC]` |
+| `local-timestamp-*` | `timestamp` without a time zone |
+| `record`, `array`, `map` | `struct`, `list`, `map<utf8, ...>` |
+| `["null", T]` | nullable `T` |
+
+Nothing is coerced (invariant 6). These records fail, and are nacked with the
+records after them, while the records before them are written and acked:
+
+| Code | When |
+| --- | --- |
+| `s3.destination.parquet_schema_missing` | the record has no payload schema |
+| `s3.destination.parquet_schema_unsupported` | the schema has no exact Parquet type: a union of two non-null types, a recursive record, an empty record, the `duration` logical type, a schema that is not Avro or not a record |
+| `s3.destination.parquet_value_mismatch` | a value does not fit its column exactly: the wrong type, an integer out of range, a float or JSON number the column cannot hold exactly, a decimal with more fraction digits than the scale or more digits than the precision, a time finer than the column's unit, a date with a time of day, an enum value that is not a symbol, a fixed value of the wrong size, a field the schema does not have, a missing field that is not nullable |
+| `s3.destination.parquet_payload_not_structured` | the payload is raw bytes (schema decoding is off) |
+
+The error names the column path (for example `payload.actor.user.uid`) and
+the rule, never the value. A schema registry error is not a record's fault:
+the batch stops at that record and nothing from there on is written.
 
 When a record is refused, the records before it in the batch are written as
 one object and acked, the refused record and the ones after it are nacked
@@ -2833,6 +3600,12 @@ twice (at-least-once). A record without the value its partitioner needs
 null field) is never written under an empty partition: it fails with the
 error code `s3.destination.partition_value`.
 
+An invalid partitioner configuration is refused when the configuration is validated, with the error code
+`s3.destination.partitioner_config`; the error names the setting and the fix. Examples: a `partitioner.fields`,
+`partitioner.pathFormat` or `partitioner.duration` set for a partitioner that does not use it, `time` without
+`partitioner.pathFormat` or with a `partitioner.duration` under 1s, an unparsable `pathFormat`, and an unknown
+`partitioner`.
+
 Differences from Kafka Connect's `FieldPartitioner` that a reader of the
 layout can notice:
 
@@ -2851,6 +3624,63 @@ layout can notice:
 `builtin:kafka` does not set `kafka.partition` yet, so `partitioner: default`
 needs it set by a processor until it does.
 
+**Amazon Security Lake (`layout: security-lake`)**
+
+`layout: security-lake` writes OCSF events into Amazon Security Lake custom sources (design: ConduitIO/conduit
+`docs/design-documents/20261214-security-data-connectors.md`, section 2b; premises verified on a real Security
+Lake in ConduitIO/conduit#3807). Records are OCSF 1.3.0 events, structured or a JSON object as raw bytes, with no
+record schema.
+
+```yaml
+format: parquet
+layout: security-lake
+aws.bucket: aws-security-data-lake-<region>-<uid>
+aws.region: us-west-1
+securityLake.sources: "3002:okta-auth:1.0"   # <class_uid>:<sourceName>:<sourceVersion>, one per class
+securityLake.accountId: "123456789012"
+```
+
+- **Where objects go.** `ext/<sourceName>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/`, the
+  location Security Lake gives each custom source; `eventDay` is the UTC day of the record's own `time`. One
+  object holds one class. `prefix` and `partitioner` cannot be set.
+- **Columns.** Typed Parquet from the OCSF 1.3.0 schema of the record's `class_uid` (zstd by default, or
+  `compression: snappy`). `unmapped`, any other generic object, `json_t` values and objects nested deeper than
+  four levels are written as their JSON encoding (a map of JSON strings for `unmapped`), so nothing is lost.
+- **Refusals.** Security Lake accepts any class and OCSF version under a source and merges them into the source's
+  table, so the connector refuses what does not belong. Each refusal fails that record (nack, so the DLQ policy
+  applies); the records before it are written and acknowledged. As with every SDK destination, the records after
+  a refused one in the same batch are nacked with it, valid or not, and delivered again after a restart.
+
+  | Code | Meaning and fix |
+  | --- | --- |
+  | `securitylake.schema_missing` | `metadata.version` or `class_uid` is missing, or names no built-in schema (only OCSF 1.3.0). Map the event to OCSF 1.3.0. |
+  | `securitylake.ocsf_version_unsupported` | `metadata.version` is above 1.3, which Security Lake does not take. Use a 1.3.0 mapping. |
+  | `securitylake.class_unrouted` | No custom source is configured for the class. Add one to `securityLake.sources`. |
+  | `securitylake.time_missing` | `time` is missing or not epoch milliseconds. Ingest time is never used. |
+  | `securitylake.account_mismatch` | `cloud.account.uid` differs from `securityLake.accountId`. Route the record to that account's destination. A record without an account goes to `accountId=external`. |
+  | `securitylake.schema_mismatch` | A value does not fit its column (the message names the column and the rule), an attribute is not in the class, or a string is not valid UTF-8. Fix the mapping. |
+  | `securitylake.record_too_large` | The record alone encodes to more than the 64 MiB object bound. Trim it (for example a large `raw_data`) before the destination. |
+
+- **Window and object size.** Set `sdk.batch.size: 100000` and `sdk.batch.delay: 5m` (100000 typed events are
+  about 64 MiB at the 680 bytes per event measured in ConduitIO/conduit#3807). The destination's general defaults
+  (1000 records, 1 second) would cut objects of well under 1 MB, which Security Lake handles but at a high cost
+  per event. On the classic engine the SDK batches with these settings; on arch-v2 the engine batches with the
+  pipeline's settings and hands the connector none. The layout never changes them. It logs
+  `securitylake.small_objects` at Open when the settings it sees are below the recommended values, and
+  `securitylake.batch_unseen` when it sees no batching (always on arch-v2, where it cannot check). Objects are cut
+  at 64 MiB: arch-v2 stops a pipeline whose destination acknowledges nothing for one minute
+  (`pipeline.destination_withheld_acks`), and encoding a 256 MB typed OCSF object alone took about 32 s on a fast
+  machine. On arch-v2 keep `sdk.batch.size` so that a flush encodes and uploads well under a minute. Records are
+  acknowledged only after the `PutObject` of every object that holds them; a restart redelivers the rest
+  (duplicates under new keys, never an overwrite).
+- **No Open probe.** The conditional-write probe is not written under a lake location: the custom source's role
+  cannot delete it, and the lake's lifecycle rule does not cover it. Every `PutObject` still sends
+  `If-None-Match: *`, and no ACL header.
+- **Credentials.** Security Lake gives each custom source a role to assume with an external ID; assume-role
+  settings come in a later release. The role's sessions last one hour.
+- **Retention.** The lake expires objects by when they were written, not by `eventDay`, so a late event lives the
+  full retention from its write.
+
 Author: Meroxa, Inc.
 
 #### Source parameters
@@ -2858,11 +3688,14 @@ Author: Meroxa, Inc.
 | Key | Type | Default | Required | Description | Validations |
 | --- | --- | --- | --- | --- | --- |
 | `aws.accessKeyId` | string |  | no | AWS access key id. Optional, but must be set together with aws.secretAccessKey. When both are unset the connector uses the Conduit host's ambient AWS identity (the AWS SDK default credential chain: environment, shared config and SSO, web identity/IRSA, ECS and EC2 roles), but only if the Conduit operator enabled connectors.ambient-credentials and listed the bucket, and only as the built-in connector (builtin:s3). Otherwise the connector refuses with connector.ambient_credentials_disabled. |  |
+| `aws.assumeRole.arn` | string |  | no | An IAM role to assume with aws.accessKeyId and aws.secretAccessKey as the base credentials, for example the role Amazon Security Lake gives a custom source. The connector assumes it at Open (a refusal stops it with s3.auth.assume_role_failed) and refreshes the credentials before they expire. Requires the static keys; not combined with ambient credentials. With aws.endpoint set, STS is called at that endpoint. |  |
+| `aws.assumeRole.externalId` | string |  | no | The external ID the role's trust policy requires (Security Lake sets one for each custom source). Only with aws.assumeRole.arn. |  |
 | `aws.bucket` | string |  | yes | the AWS S3 bucket name. | required |
 | `aws.endpoint` | string |  | no | The endpoint to connect to. Set this when using an S3-compatible object store such as MinIO (for example http://localhost:9000). Leave empty to use the default AWS endpoints. The AWS_ENDPOINT_URL environment variable is also honored when this is empty. Note that an http:// endpoint sends every request, including the SigV4 Authorization header that carries the access key ID, in the clear: use https:// for anything that is not on localhost. |  |
 | `aws.pathStyle` | bool | false | no | Use path-style addressing (http://endpoint/bucket/key) instead of virtual-hosted addressing (http://bucket.endpoint/key). Set this to true when using an S3-compatible store that does not support virtual-hosted addressing. The default MinIO setup (started without MINIO_DOMAIN) is one: it ignores the bucket in the host name and takes the first path segment as the bucket instead. What comes back depends on the key: with a prefix configured the remaining segments are still a key, so PutObject fails with a 404 NoSuchBucket; without a prefix there is no key left and MinIO answers with a 400 MalformedXML. Leave false for AWS S3. |  |
 | `aws.region` | string |  | yes | the AWS S3 bucket region | required |
 | `aws.secretAccessKey` | string |  | no | AWS secret access key. Optional, but must be set together with aws.accessKeyId. See aws.accessKeyId for ambient credentials. |  |
+| `cdc.allowLossyListing` | bool | false | no | UNSAFE, can lose change events. Change capture in listing mode (the default mode) misses, with no error: (b) an object that becomes visible later than lookbackPeriod after its LastModified (replica lag, a slow PUT, a restore); (c) an identical re-put within the same second; (e) in a versioned bucket, intermediate versions written within one poll (only the latest is emitted); (f) an undelete, or a permanent delete of the latest version. Open refuses listing mode with the error code s3.source.listing_lossy unless this is true. Use mode: notifications for lossless change capture (ConduitIO/conduit-connector-s3#1183). |  |
 | `cdc.allowMissedUploads` | bool | false | no | UNSAFE, can lose data. A multipart upload older than cdc.maxPendingUploadAge that the source cannot track is refused by default: the source stops with the error code s3.source.upload_past_max_age, because if the upload completes its object is missed. true logs it (code s3.source.stale_upload_ignored) and goes on; the object of such an upload is then silently not delivered. |  |
 | `cdc.allowUnversionedBucket` | bool | false | no | UNSAFE, loses deletes and updates. Change capture on a bucket without versioning reports a delete never and an overwrite as a create, so Open refuses such a bucket (and a bucket whose versioning cannot be read) with the error code s3.source.bucket_unversioned. Enable versioning on the bucket (needs s3:GetBucketVersioning to verify), or set this to true to accept that deletes are not captured and overwrites arrive as creates. |  |
 | `cdc.maxEarlyObjects` | int | 16384 | no | The largest number of new objects delivered before they settle (the early set kept in every position, about 20 bytes per object). A bucket written faster than cdc.maxEarlyObjects / lookbackPeriod gets the excess up to lookbackPeriod later. Memory: positions take up to records in flight x (80 + key length + 20 x this) bytes. 0 delivers everything only once settled. At most 16384. The default delivers a burst of the SDK acceptance suite's maximum batch (10000) at once instead of deferring it for lookbackPeriod. |  |
@@ -2870,9 +3703,32 @@ Author: Meroxa, Inc.
 | `cdc.maxSettledBytesPerPoll` | int | 67108864 | no | The memory budget, in bytes, for the settled objects one poll delivers (a catch-up after downtime continues on the next poll). |  |
 | `cdc.maxTrackedUploads` | int | 256 | no | The largest number of long-running multipart uploads tracked in a position. When more run at once, the oldest untracked one delays settling until a slot frees up. At most 10000. |  |
 | `cdc.multipartHold` | bool | true | no | Track in-progress multipart uploads, so that an upload running longer than lookbackPeriod is not missed (AWS stamps the completed object with the time the upload started). Needs s3:ListBucketMultipartUploads. UNSAFE when false, can lose data: such an upload is silently missed. Open refuses false with the error code s3.source.multipart_hold_disabled unless cdc.allowMissedUploads is true too. |  |
-| `lookbackPeriod` | duration | 5m | no | The late-visibility tolerance of change capture. An object is "settled" once it is older than this (by the store's clock); the source assumes that no object becomes visible in listings later than this after its LastModified (replication lag, a slow PUT and clock skew between store nodes must stay below it; multipart uploads are tracked separately). New objects are delivered at once while they fit cdc.maxEarlyObjects, the rest when they settle, so this is also the maximum extra latency on a busy bucket. Positions resume exactly whatever the value. 30s or more is supported; 1s to 29s is deprecated (a warning; rejected in a later release); 0 is accepted but lossy for late-visible objects; above 24h is rejected. |  |
+| `lookbackPeriod` | duration | 5m | no | The late-visibility tolerance of change capture. An object is "settled" once it is older than this (by the store's clock); the source assumes that no object becomes visible in listings later than this after its LastModified (replication lag, a slow PUT and clock skew between store nodes must stay below it; multipart uploads are tracked separately). New objects are delivered at once while they fit cdc.maxEarlyObjects, the rest when they settle, so this is also the maximum extra latency on a busy bucket. Positions resume exactly whatever the value. 30s or more is supported; 1s to 29s is deprecated (a warning; rejected in a later release); above 24h is rejected. Any value, 0 included, is lossy for an object visible later than this: listing mode needs cdc.allowLossyListing (see there). |  |
+| `mode` | string | listing | no | How the source finds new objects. listing (the default) lists the bucket every pollingPeriod; it can miss change events (see cdc.allowLossyListing) and Open refuses it unless cdc.allowLossyListing is true. notifications reads S3 event notifications from an SQS queue and reconciles against the bucket listing (see "Notification mode"). | inclusion(listing,notifications) |
+| `notifications.allowUnreconciled` | bool | false | no | UNSAFE, can lose data. Required with notifications.reconcile none: an object whose notification is lost (queue purged, message expired, routing changed) is then never delivered. |  |
+| `notifications.envelope` | string |  | no | How notifications reach the queue: direct (S3 to SQS), sns (S3 to SNS to SQS) or eventbridge (S3 to EventBridge to SQS). Configured, never guessed (notification mode). |  |
+| `notifications.objectsImmutable` | bool | false | no | The objects are never overwritten (log buckets usually are not). Lets notification mode read an unversioned bucket, where an overwrite between a notification and the read would deliver the new bytes. |  |
+| `notifications.queueURL` | string |  | no | The URL of the SQS queue that receives the bucket's event notifications (notification mode). |  |
+| `notifications.reconcile` | string | watermark | no | watermark (the default) reconciles notifications against the bucket listing from a committed watermark, which delivers objects whose notifications were lost. none turns reconciliation off and needs notifications.allowUnreconciled. | inclusion(watermark,none) |
+| `notifications.redriveQueueURL` | string |  | no | The URL of the queue's redrive dead-letter queue, read as a second input. A queue with a redrive policy is refused unless this is set (notification mode). |  |
+| `notifications.routeCheck` | string | verify | no | verify (the default) checks that the bucket routes its notifications to the queue. skip is the named way past a routing check that cannot run (for example a bucket in another account); it requires reconciliation (notification mode). | inclusion(verify,skip) |
+| `notifications.start` | string | snapshot | no | Where a new pipeline starts (notification mode). snapshot (the default) delivers the objects already in the bucket first, then the notified ones. now skips the existing objects and delivers only what is notified from now on (a named opt-in, approved by DeVaris on 2026-12-15). | inclusion(snapshot,now) |
+| `notifications.verifyInterval` | duration | 10m | no | How often the queue's redrive policy, retention and the bucket's routing are checked again (notification mode). |  |
 | `pollingPeriod` | duration | 1s | no | polling period for the CDC mode, formatted as a time.Duration string. |  |
 | `prefix` | string |  | no | the S3 key prefix. |  |
+| `reader.compression` | string | none | no | Decompression applied to an object before reader.format: none (the default) or gzip. gzip works with object, jsonl and cloudtrail, not with parquet (refused with s3.source.config_invalid). A corrupt or truncated gzip stream stops the source with the error code s3.reader.gzip_failed. | inclusion(none,gzip) |
+| `reader.format` | string | object | no | How an object is split into records. object (the default) emits the whole object as one record, as before. jsonl emits one record per line holding a JSON value. cloudtrail emits one record per element of a CloudTrail log file's Records array. parquet emits one record per row, as a JSON object (the value mapping is in the README). An object that does not decode to its end stops the source with the error code s3.reader.<format>_failed, naming the record index and the byte offset; none of its records are emitted. | inclusion(object,jsonl,cloudtrail,parquet) |
+| `reader.maxRecordBytes` | int | 67108864 | no | The largest record a reader emits, in bytes (with reader.format object and gzip, the largest decompressed object). A larger record stops the source with s3.reader.<format>_failed. It also bounds the decompressed input a reader buffers. 0 is the default. |  |
+| `reader.parquet.maxRowGroupBytes` | int | 268435456 | no | The memory bound of the parquet reader, in bytes. A row group or column chunk that declares more than this uncompressed, or a page whose header declares more, fails the object with s3.reader.parquet_failed before anything is allocated for it, and decoding one row group may allocate at most twice this. The default, 256 MiB, is the largest row group Amazon Security Lake accepts. 0 is the default. |  |
+| `reconcile.interval` | duration | 10m | no | How often a reconciliation pass runs. |  |
+| `reconcile.margin` | duration | 5m | no | How far below the watermark a pass lists (late-visible objects). |  |
+| `reconcile.maxListedObjects` | int | 100000 | no | The most object versions and delete markers under the prefix that reconciliation lists in full each pass. Open refuses a larger prefix, and a pass that finds more stops, with s3.reconcile.unbounded_listing. |  |
+| `reconcile.maxTracked` | int | 16384 | no | The largest delivered set kept in every position (about 20 bytes per object version delivered since the watermark). Over it the source runs a pass early; if that does not bring it under, it stops with s3.reconcile.set_limit. At most 65536. |  |
+| `reconcile.prefixTemplate` | string |  | no | The date layout of the keys, for example AWSLogs/<account>/CloudTrail/<region>/{YYYY}/{MM}/{DD}/. Tokens: {YYYY}, {MM}, {DD}, optionally {HH}. |  |
+| `reconcile.producer` | string |  | no | What writes the objects: cloudtrail, vpc-flow-logs or logpush (producers whose keys are dated by write time), or other. Only a declared write-time producer may use reconcile.prefixTemplate; with other the prefix is listed in full. A producer whose key layout has not been verified yet is refused with s3.reconcile.producer_unverified. |  |
+| `reconcile.settle` | duration | 5m | no | How old an object must be before a pass considers it settled. |  |
+| `reconcile.templateTimeZone` | string | UTC | no | The time zone of the dates in reconcile.prefixTemplate. |  |
+| `reconcile.templateTolerance` | duration | 24h | no | How far a notified key's template date may be from the notification's event time, earlier or later, before the source stops with s3.reconcile.template_mismatch. |  |
 | `sdk.batch.delay` | duration | 0s | no | Maximum delay before an incomplete batch is read from the source. 0 returns what is already queued without waiting. |  |
 | `sdk.batch.size` | int | 0 | no | Maximum size of batch before it gets read from the source. | greater-than(-1) |
 | `sdk.schema.context.enabled` | bool | true | no | Specifies whether to use a schema context name. If set to false, no schema context name will be used, and schemas will be saved with the subject name specified in the connector (not safe because of name conflicts). |  |
@@ -2888,6 +3744,8 @@ Author: Meroxa, Inc.
 | Key | Type | Default | Required | Description | Validations |
 | --- | --- | --- | --- | --- | --- |
 | `aws.accessKeyId` | string |  | no | AWS access key id. Optional, but must be set together with aws.secretAccessKey. When both are unset the connector uses the Conduit host's ambient AWS identity (the AWS SDK default credential chain: environment, shared config and SSO, web identity/IRSA, ECS and EC2 roles), but only if the Conduit operator enabled connectors.ambient-credentials and listed the bucket, and only as the built-in connector (builtin:s3). Otherwise the connector refuses with connector.ambient_credentials_disabled. |  |
+| `aws.assumeRole.arn` | string |  | no | An IAM role to assume with aws.accessKeyId and aws.secretAccessKey as the base credentials, for example the role Amazon Security Lake gives a custom source. The connector assumes it at Open (a refusal stops it with s3.auth.assume_role_failed) and refreshes the credentials before they expire. Requires the static keys; not combined with ambient credentials. With aws.endpoint set, STS is called at that endpoint. |  |
+| `aws.assumeRole.externalId` | string |  | no | The external ID the role's trust policy requires (Security Lake sets one for each custom source). Only with aws.assumeRole.arn. |  |
 | `aws.bucket` | string |  | yes | the AWS S3 bucket name. | required |
 | `aws.endpoint` | string |  | no | The endpoint to connect to. Set this when using an S3-compatible object store such as MinIO (for example http://localhost:9000). Leave empty to use the default AWS endpoints. The AWS_ENDPOINT_URL environment variable is also honored when this is empty. Note that an http:// endpoint sends every request, including the SigV4 Authorization header that carries the access key ID, in the clear: use https:// for anything that is not on localhost. |  |
 | `aws.pathStyle` | bool | false | no | Use path-style addressing (http://endpoint/bucket/key) instead of virtual-hosted addressing (http://bucket.endpoint/key). Set this to true when using an S3-compatible store that does not support virtual-hosted addressing. The default MinIO setup (started without MINIO_DOMAIN) is one: it ignores the bucket in the host name and takes the first path segment as the bucket instead. What comes back depends on the key: with a prefix configured the remaining segments are still a key, so PutObject fails with a 404 NoSuchBucket; without a prefix there is no key left and MinIO answers with a 400 MalformedXML. Leave false for AWS S3. |  |
@@ -2895,11 +3753,14 @@ Author: Meroxa, Inc.
 | `aws.secretAccessKey` | string |  | no | AWS secret access key. Optional, but must be set together with aws.accessKeyId. See aws.accessKeyId for ambient credentials. |  |
 | `aws.serverSideEncryption` | string |  | no | Server-side encryption to request for every object written: AES256 (SSE-S3), aws:kms (SSE-KMS) or aws:kms:dsse (DSSE-KMS). Leave empty to send no encryption header, so the bucket's default encryption applies (on AWS every bucket encrypts with SSE-S3 by default; an S3-compatible store may store the object unencrypted). An explicit value overrides the bucket default: setting AES256 on a bucket whose default is SSE-KMS stores objects with SSE-S3 instead. |  |
 | `aws.sseKmsKeyId` | string |  | no | The KMS key ID, key ARN, alias name or alias ARN to encrypt objects with. Only valid when aws.serverSideEncryption is aws:kms or aws:kms:dsse; when empty with those modes, S3 uses the bucket's default KMS key, or the AWS managed key aws/s3. |  |
-| `compression` | string |  | no | Compression of the objects: none or gzip for json and bytearray (gzip appends .gz to the extension), none, gzip or snappy (the column codec) for parquet. Empty means the format's default: none for json and bytearray, gzip for parquet. |  |
-| `conditionalWrites` | bool | true | no | Send If-None-Match: * with every PutObject, so that the store refuses to replace an existing object (error s3.destination.key_exists) instead of silently overwriting one whose records were already acknowledged. Object keys are unique by construction; this makes any collision fail loudly (a 412 can also be the AWS SDK retrying this writer's own write after a lost response: then the redelivered records are a duplicate, never a loss). Tested on MinIO; AWS S3 documents support. Set to false for a store that answers with s3.destination.conditional_writes_unsupported. A store that silently ignores the header writes unconditionally, without a warning. |  |
+| `compression` | string |  | no | Compression of the objects: none or gzip for json and bytearray (gzip appends .gz to the extension), none, gzip, snappy or zstd (the column codec) for parquet. Empty means the format's default: none for json and bytearray, gzip for parquet. |  |
+| `conditionalWrites` | bool | true | no | Send If-None-Match: * with every PutObject, so that the store refuses to replace an existing object (error s3.destination.key_exists) instead of silently overwriting one whose records were already acknowledged. Object keys are unique by construction; this makes any collision fail loudly (a 412 can also be the AWS SDK retrying this writer's own write after a lost response: then the redelivered records are a duplicate, never a loss). Tested on MinIO; AWS S3 documents support. At Open the destination probes the store: it writes an object under <prefix>/.conduit-probe/ twice with the header and refuses to start (s3.destination.conditional_writes_ignored) unless the second write is refused with 412, so a store that silently ignores the header is caught. The probe object is deleted again. Set to false for a store that answers with s3.destination.conditional_writes_unsupported or that ignores the header. That sends plain PutObjects and turns the probe off: the store then silently overwrites an existing key. Keys stay unique by construction, so a redelivered batch is a new object (a duplicate, never a loss); only a key collision would overwrite an acknowledged object. Open logs s3.destination.conditional_writes_off. |  |
 | `format` | string |  | yes | The destination format: "json" (one OpenCDC-shaped JSON object per line), "parquet", or "bytearray" (the payload bytes of every record followed by format.bytearray.separator; Kafka Connect's ByteArrayFormat, and with format.bytearray.extension set to .json the bytes Kafka Connect's JsonFormat writes for JSON values). bytearray fails a record without a payload (a delete or a Kafka tombstone) or with an empty one (indistinguishable from a tombstone) with the error s3.destination.null_value; json fails a record that is not valid UTF-8 with s3.destination.invalid_utf8. | required, inclusion(parquet,json,bytearray) |
+| `format.allowBeforeImageLoss` | bool | false | no | UNSAFE: drops the before image of updates and deletes. Format json and parquet store a record's before image (Payload.Before); format bytearray and layout security-lake cannot, and refuse a record that carries one with s3.destination.before_image_unrepresentable. Set this to true to write such records without their before image; Open then logs one error-level line. |  |
 | `format.bytearray.extension` | string | .bin | no | File extension of objects written by format bytearray, with or without the leading dot. |  |
 | `format.bytearray.separator` | string | \n | no | Written after every record by format bytearray. The escapes \n, \r, \t and \\ are resolved. The separator is not escaped inside payloads, so a payload that contains it cannot be split back unambiguously (as with Kafka Connect's ByteArrayFormat); pick a separator the data cannot contain, or use json or parquet. |  |
+| `format.parquet.typed` | bool | false | no | Write Parquet with a typed payload column instead of the payload as one string. The column types come from the record's payload schema (the opencdc.payload.schema.* metadata, resolved in Conduit's schema registry): ints, floats, decimals, dates, times, timestamps, nested records, lists, maps and nullability map to the matching Parquet types. operation, position, key and metadata stay as in the default layout. Records with different payload schemas go to different objects. A record without a payload schema (s3.destination.parquet_schema_missing), with a schema that has no exact Parquet type (s3.destination.parquet_schema_unsupported), with a value that does not fit its column exactly (s3.destination.parquet_value_mismatch) or with a raw payload (s3.destination.parquet_payload_not_structured) fails; nothing is coerced. Only with format parquet. |  |
+| `layout` | string | default | no | The object layout: "default" (the format's objects under prefix, with partitioner) or "security-lake" (OCSF 1.3.0 events as typed Parquet in Amazon Security Lake custom sources: one class per object under ext/<source>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/). security-lake needs format parquet, no prefix and no partitioner; it writes no Open probe, and cuts objects at 64 MiB. Set sdk.batch.size 100000 and sdk.batch.delay 5m with it (Open warns below them). A record it cannot place fails with a securitylake.* code (see the README). | inclusion(default,security-lake) |
 | `partitioner` | string | none | no | The directory layout under the prefix (<name> is the object name, <UnixNano>-<writer id>-<counter>). "none" writes every batch to <prefix>/<name>.<ext>, as earlier versions do. The others reproduce the directories of the Kafka Connect S3 sink's partitioners, under <prefix>/<collection>/ (the collection is the opencdc.collection metadata, the topic for records from builtin:kafka): "default" adds partition=<kafka.partition metadata>, "field" adds <field>=<value> per field in partitioner.fields, "time" adds the record time formatted with partitioner.pathFormat, "hourly" and "daily" are "time" with Kafka Connect's hourly and daily patterns. A batch is split into one object per directory. A record that lacks the value its partitioner needs is not written: it fails with the error code s3.destination.partition_value. | inclusion(none,default,field,time,hourly,daily) |
 | `partitioner.duration` | duration |  | no | The width of a time partition for partitioner "time", at least 1s (Kafka Connect: partition.duration.ms). The record time is floored to a multiple of it in partitioner.timezone. |  |
 | `partitioner.fields` | string |  | no | Comma-separated payload fields for partitioner "field", dots for nested fields (Kafka Connect: partition.field.name). The payload must be structured data or a raw JSON object. |  |
@@ -2916,8 +3777,11 @@ Author: Meroxa, Inc.
 | `sdk.record.format.options` | string |  | no | Options to configure the chosen output record format. Options are normally key=value pairs separated with comma (e.g. opt1=val2,opt2=val2), except for the `template` record format, where options are a Go template. |  |
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
+| `securityLake.accountId` | string |  | no | The accountId partition for layout security-lake (12 digits). A record whose cloud.account.uid differs fails with securitylake.account_mismatch; a record with no account goes to accountId=external. |  |
+| `securityLake.region` | string |  | no | The region partition for layout security-lake. Empty means aws.region. |  |
+| `securityLake.sources` | string |  | no | Custom sources for layout security-lake: comma-separated <class_uid>:<sourceName>:<sourceVersion> entries, one per OCSF class, as Security Lake created them (for example 3002:okta-auth:1.0). A record of another class fails with securitylake.class_unrouted. |  |
 
-## 3. Error codes (354)
+## 3. Error codes (357)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2949,6 +3813,7 @@ Author: Meroxa, Inc.
 | `connector.delete_hook_failed` | FailedPrecondition | CodeConnectorDeleteHookFailed is raised when a connector's delete is refused because the plugin's "deleted" hook did not succeed: the plugin could not be dispensed (a missing or broken binary) or its hook returned an error. The hook is the only way Conduit can release what the connector created on the other side (a Postgres replication slot, for example), so the connector is left in place and the delete can be retried once the cause is fixed — removing the record first would orphan that resource with nothing left to retry from (#3058).  A cause that carries its own code keeps it: a delete refused because the connector is still running reports CodeConnectorRunning. |
 | `connector.delete_hook_ran` | FailedPrecondition | CodeConnectorDeleteHookRan is raised when a connector is started after a delete that was rolled back but had already delivered the "deleted" lifecycle event to the plugin. The plugin may have released resources its saved position depends on (for example a Postgres replication slot), so resuming from that position could skip records. The connector refuses to start until it is deleted and created again, or Conduit is restarted after the resources were checked (#3137). |
 | `connector.delete_hook_unresolvable` | FailedPrecondition | CodeConnectorDeleteHookUnresolvable is raised when a connector is deleted while its stored settings no longer resolve (an environment variable that left env.allow or is gone, a path outside the allowed directories), so the plugin's "deleted" hook cannot run. Deleting anyway would leave what the hook cleans up behind: a Postgres replication slot keeps retaining WAL on the database until someone drops it. The delete is refused; restore the setting, or delete with force to skip the hook. |
+| `connector.deleting` | FailedPrecondition | CodeConnectorDeleting is raised when a connector is started while it is being deleted. The start would write the connector's record (its active config) after the delete removed it, and bring it back (#3813). |
 | `connector.egress_blocked` | PermissionDenied | CodeEgressBlocked is raised when a connector setting names a target that is not allowed. It cannot be changed through the API: a metadata endpoint is never allowed, and the allowlist is the operator's. |
 | `connector.endpoint_link_local` | PermissionDenied | CodeEndpointLinkLocal is raised when an ambient-credential connection would go to a link-local or cloud metadata address. |
 | `connector.endpoint_not_allowed` | PermissionDenied | CodeEndpointNotAllowed is raised when, under ambient credentials, an endpoint is not https or not an exact allow-endpoints entry. |
@@ -2956,6 +3821,8 @@ Author: Meroxa, Inc.
 | `connector.external_version_mismatch` | FailedPrecondition | CodeExternalConnectorVersionMismatch is raised when an external connector's dialed address does not implement the pconnector protocol version pkg/plugin/connector/external's Dispenser hard-coded (go-plugin performs no version negotiation on the Reattach path, so this package must verify it explicitly via a Specify round trip). |
 | `connector.instance_not_found` | NotFound | CodeConnectorNotFound is raised when a referenced connector instance cannot be located. |
 | `connector.invalid_type` | InvalidArgument | CodeConnectorInvalidType is raised when a connector type is neither "source" nor "destination". |
+| `connector.lifecycle_provenance_unknown` | FailedPrecondition | CodeConnectorLifecycleProvenanceUnknown is raised when a source that may already have run would get the "created" lifecycle event: it has no stored position and no recorded start, and it was not created by a Conduit version that records starts (it was created by an older version, before an upgrade or after a downgrade). Conduit cannot tell a connector that never started from one an older version started without recording it, and connectors treat "created" as their first start (a Kinesis source with startFromLatest starts at the tip of the stream and skips every record it had not acked), so the pipeline stops instead (#3816). Recreate the connector, or list its ID in connectors.lifecycle.confirm-first-start if this really is its first start. |
+| `connector.lifecycle_state_unknown` | FailedPrecondition | CodeConnectorLifecycleStateUnknown is raised when a source's stored state is not a source position Conduit can read. Open cannot tell whether the connector is new (its plugin gets the "created" lifecycle event) or already ran (it must not), nor where to open the plugin, so it refuses to start the connector instead of guessing or panicking (#3813). |
 | `connector.plugin_not_found` | NotFound | CodeConnectorPluginNotFound is raised when a referenced connector plugin cannot be located. |
 | `connector.protocol_deprecated` | FailedPrecondition | CodeProtocolDeprecated is logged as a warning (it is never returned) when a standalone connector plugin negotiates a connector protocol version older than the current one (protocol v2 or v1; the current one is v3). Protocol v1 is first announced by this warning and is removed no earlier than v0.25. It is not an error: the plugin loads and runs exactly as before.  Protocol v2 follows the announce, warn, remove policy: announced in the v0.21 notes, warned about from v0.23, removed no earlier than v0.24, after which such a plugin is refused at load. The warning names the plugin, its version, the negotiated protocol and the removal release. Rebuild the plugin with a conduit-connector-sdk release that supports protocol v3 (v0.17.0 or later; the Python SDK and the Kafka Connect wrapper have no v3 release yet, see #3512). See docs/operations/plugin-protocol-deprecated.md. |
 | `connector.proxy_not_allowed` | PermissionDenied | CodeProxyNotAllowed is raised when a proxy variable is set and the operator has not set connectors.ambient-credentials.allow-proxy. |

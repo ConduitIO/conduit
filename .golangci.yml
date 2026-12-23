@@ -250,6 +250,12 @@ linters:
         path: pkg/plugin/processor/builtin/impl
       - linters:
           - goconst
+        # kafkaMirrorFirstRelease maps connector versions to the first Conduit
+        # release that bundles them. .github/scripts/kafka_mirror_release_gate.py
+        # parses those lines as literals, so they cannot become constants.
+        path: pkg/kcmigrate/emit/finish\.go
+      - linters:
+          - goconst
         # test fixtures and acceptance-test harnesses are not named *_test.go
         # but are test-only code where repeated literals are expected
         path: (pkg/provisioning/test/|_testing\.go)
