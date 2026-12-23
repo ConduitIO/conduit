@@ -56,8 +56,6 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: Test
-        # The test coverate and the test report are needed for the SonarCloud analysis
-        #
         # Issue #2534: -shuffle=on randomizes test (and subtest) execution
         # order within each package, which catches tests that depend on
         # process-global state or execution order without needing -count>1.

@@ -140,3 +140,28 @@ func TestAcceptNamedOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestAcceptedGaps_NotesWithSameRule checks that the report shows every
+// accepted note without accepting the unacknowledged one or allowing startup.
+func TestAcceptedGaps_NotesWithSameRule(t *testing.T) {
+	is := is.New(t)
+	unaccepted := kcmigrate.CodeSMTUnsupported.Reason()
+	plain := kcmigrate.CodeConverterUnknown.Reason()
+	named := kcmigrate.CodeSMTConverterDefault.Reason()
+	rep := kcmigrate.NewReport("v")
+	rep.Connectors = []kcmigrate.ReportConnector{{
+		Name: "c", Pipeline: "c.yaml",
+		Notes: []kcmigrate.Note{
+			{Code: unaccepted, Blocking: true, Reason: "r", Fix: "f"},
+			{Code: plain, Blocking: true, Reason: "r", Fix: "f"},
+			{Code: named, Blocking: true, Reason: "r", Fix: "f"},
+			{Code: "informational", Reason: "r"},
+		},
+	}}
+	rep.Summarize()
+
+	req := Request{AcceptGaps: true, AcceptCodes: []string{named}}
+	is.Equal(acceptedGaps(rep, req), []kcmigrate.AcceptedGap{{Connector: "c", Code: plain}, {Connector: "c", Code: named}})
+	is.True(!verdict(rep, req))
+	is.Equal(pipelineStatus(rep.Connectors[0], "", req, false), kcmigrate.PipelineStopped)
+}
