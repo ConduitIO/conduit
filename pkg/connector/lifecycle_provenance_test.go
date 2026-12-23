@@ -35,7 +35,8 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// Tests for #3816: every start is recorded, whatever the plugin answers, and
+// Tests for #3816: every start is recorded, except a config change the plugin
+// answers with Unimplemented (#3832), and
 // a source that this version did not create, with no position and no
 // recorded start, is refused instead of getting "created".
 

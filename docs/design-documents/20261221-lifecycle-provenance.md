@@ -47,7 +47,7 @@ any other.
 
 ## Decision
 
-### Part 1: every start is recorded, whatever the plugin answers
+### Part 1: every start is recorded, except a config change the plugin answers with `Unimplemented`
 
 `Source.activateConfig` and `Destination.Open` make `LastActiveConfig` durable before the plugin opens whenever it
 differs from the config and the plugin acknowledged the change or the start is the first one, not only when an event
