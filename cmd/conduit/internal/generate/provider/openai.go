@@ -57,7 +57,8 @@ func (o *OpenAI) Complete(ctx context.Context, req CompletionRequest) (Completio
 	}
 
 	resp, err := goopenai.NewClientWithConfig(cfg).CreateChatCompletion(ctx, goopenai.ChatCompletionRequest{
-		Model:     orDefaultStr(req.Model, orDefaultStr(o.Model, DefaultOpenAIModel)),
+		Model: orDefaultStr(req.Model, orDefaultStr(o.Model, DefaultOpenAIModel)),
+		//nolint:staticcheck // SA1019: kept on max_tokens on purpose; OpenAI-compatible servers reached through BaseURL do not all accept max_completion_tokens.
 		MaxTokens: DefaultMaxTokens,
 		Messages: []goopenai.ChatCompletionMessage{
 			{Role: goopenai.ChatMessageRoleSystem, Content: req.System},

@@ -20,9 +20,9 @@ const _Status_name = "RunningSystemStoppedUserStoppedDegradedRecovering"
 var _Status_index = [...]uint8{0, 7, 20, 31, 39, 49}
 
 func (i Status) String() string {
-	idx := int(i) - 1
-	if i < 1 || idx >= len(_Status_index)-1 {
+	if i < 1 || i > 5 {
 		return "Status(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 1
 	return _Status_name[_Status_index[idx]:_Status_index[idx+1]]
 }

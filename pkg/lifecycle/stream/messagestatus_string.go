@@ -18,9 +18,9 @@ const _MessageStatus_name = "AckedNackedOpen"
 var _MessageStatus_index = [...]uint8{0, 5, 11, 15}
 
 func (i MessageStatus) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_MessageStatus_index)-1 {
+	if i < 0 || i > 2 {
 		return "MessageStatus(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 0
 	return _MessageStatus_name[_MessageStatus_index[idx]:_MessageStatus_index[idx+1]]
 }

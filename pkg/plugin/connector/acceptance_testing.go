@@ -657,7 +657,7 @@ func testSource_BlockingFunctions(t *testing.T, tdf testDispenserFunc) {
 
 			// ensure that the call to the function is blocked
 			select {
-			case <-fnErr:
+			case <-fnErr: //nolint:errcheck // the call returning at all is the failure; its error is irrelevant
 				t.Fatal("plugin call should block")
 			case <-time.After(time.Second):
 			}
@@ -1142,7 +1142,7 @@ func testDestination_BlockingFunctions(t *testing.T, tdf testDispenserFunc) {
 
 			// ensure that the call to the function is blocked
 			select {
-			case <-fnErr:
+			case <-fnErr: //nolint:errcheck // the call returning at all is the failure; its error is irrelevant
 				t.Fatal("plugin call should block")
 			case <-time.After(time.Second):
 			}
