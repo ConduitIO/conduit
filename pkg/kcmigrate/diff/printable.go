@@ -128,8 +128,6 @@ var (
 )
 
 // printableShapes is the allowlist: key name to the shape of its values.
-//
-//nolint:goconst // a list of key names; the repeats are in tests and rule lookups
 var printableShapes = map[string]shape{
 	// Identity.
 	"name":            identifier,
