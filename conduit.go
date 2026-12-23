@@ -637,7 +637,7 @@ func awaitReady(cancel context.CancelFunc, done chan error, ready <-chan struct{
 			// is being returned for the caller to Stop later.
 			cancel()
 			// Invariant 7: report what the drain did, as Handle.Stop does. A
-			// forced or failed drain is not hidden behind the provisioning
+			// forced stop or a runtime error is not hidden behind the provisioning
 			// error (#3836); drainResult drops only the context.Canceled
 			// that cancel itself causes.
 			drainErr := drainResult(<-done)
