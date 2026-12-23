@@ -72,6 +72,11 @@ The count is kept per source connector, in memory, for the life of the pipeline'
 
 ## Ending the loop: `max-same-record-retries`
 
+If an error-recovery setting is invalid, `conduit doctor --json` reports
+`common.invalid_argument`, the first invalid setting's `configPath`, and a
+suggested correction. The message lists every error-recovery setting that
+failed validation.
+
 `pipelines.error-recovery.max-same-record-retries` (flag `--pipelines.error-recovery.max-same-record-retries`) is the
 number of no-progress recoveries of one source after which the pipeline degrades instead of recovering again.
 

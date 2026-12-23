@@ -22,6 +22,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/conduit"
 	"github.com/conduitio/conduit/pkg/conduit/check"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 )
 
@@ -111,7 +112,7 @@ func (c configValidateCheck) Run(_ context.Context) check.CheckResult {
 		}
 	}
 
-	return check.CheckResult{
+	result := check.CheckResult{
 		Status:     check.StatusFail,
 		Category:   CategoryConfig,
 		Code:       conduiterr.CodeInvalidArgument.Reason(),
@@ -119,23 +120,23 @@ func (c configValidateCheck) Run(_ context.Context) check.CheckResult {
 		Message:    err.Error(),
 		Suggestion: "fix the invalid or missing config field and re-run `conduit doctor`",
 	}
+	// A result has one config path. If validation joins several errors, use
+	// the first coded error's metadata and keep all messages above.
+	var coded *conduiterr.ConduitError
+	if cerrors.As(err, &coded) {
+		result.Code = coded.Code.Reason()
+		if coded.ConfigPath != "" {
+			result.ConfigPath = coded.ConfigPath
+		}
+		if coded.Suggestion != "" {
+			result.Suggestion = coded.Suggestion
+		}
+	}
+	return result
 }
 
-// configFieldPattern extracts the dotted config key from a
-// Config.Validate() error message. Every leaf error Validate can return
-// today is produced by requiredConfigFieldErr or invalidConfigFieldErr
-// (pkg/conduit/config.go), both of which start the message with the
-// quoted, dotted field name (e.g. `"db.badger.path" config value is
-// required`) — this pattern captures exactly that quoted prefix.
-//
-// It deliberately does not attempt to parse the error-recovery validation
-// errors (validateErrorRecovery), which join multiple, differently-shaped
-// messages under an "invalid error recovery config: %w" wrapper: a
-// best-effort match there would silently anchor a fail result to a
-// misleading path. When the pattern doesn't match, ConfigPath is left
-// empty rather than guessed at — a --json consumer or a human still gets
-// the fail with its full message, they just don't get a configPath
-// pointer.
+// configFieldPattern recognizes the quoted, dotted key in legacy validation
+// errors that carry no structured config path.
 var configFieldPattern = regexp.MustCompile(`^"([a-zA-Z0-9_.-]+)" config value`)
 
 func configPathFromValidateErr(err error) string {

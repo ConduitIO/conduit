@@ -20,6 +20,7 @@ import (
 
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/matryer/is"
@@ -483,6 +484,34 @@ func TestConfig_Validate(t *testing.T) {
 				is.True(got != nil) // expected an error
 				is.Equal(tc.want.Error(), got.Error())
 			}
+		})
+	}
+}
+
+func TestValidateErrorRecoveryStructuredErrors(t *testing.T) {
+	tests := []struct {
+		key string
+		set func(*Config)
+	}{
+		{"min-delay", func(c *Config) { c.Pipelines.ErrorRecovery.MinDelay = 0 }},
+		{"max-delay", func(c *Config) { c.Pipelines.ErrorRecovery.MaxDelay = 0 }},
+		{"min-delay", func(c *Config) { c.Pipelines.ErrorRecovery.MinDelay = c.Pipelines.ErrorRecovery.MaxDelay + time.Second }},
+		{"backoff-factor", func(c *Config) { c.Pipelines.ErrorRecovery.BackoffFactor = -1 }},
+		{"max-retries", func(c *Config) { c.Pipelines.ErrorRecovery.MaxRetries = -2 }},
+		{"max-retries-window", func(c *Config) { c.Pipelines.ErrorRecovery.MaxRetriesWindow = 0 }},
+		{"max-same-record-retries", func(c *Config) { c.Pipelines.ErrorRecovery.MaxSameRecordRetries = 0 }},
+		{"max-same-record-retries", func(c *Config) { c.Pipelines.ErrorRecovery.MaxSameRecordRetries = -2 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			is := is.New(t)
+			cfg := DefaultConfig()
+			tt.set(&cfg)
+			var coded *conduiterr.ConduitError
+			is.True(cerrors.As(cfg.Validate(), &coded))
+			is.Equal(coded.Code, conduiterr.CodeInvalidArgument)
+			is.Equal(coded.ConfigPath, "pipelines.error-recovery."+tt.key)
+			is.True(coded.Suggestion != "")
 		})
 	}
 }
