@@ -584,7 +584,12 @@ type Handle struct {
 // Run detects this right after Ready fires (the same point
 // ProvisionService.Init has already run), gracefully stops what it just
 // started (Invariant 7 — the identical drain Handle.Stop would trigger), and
-// returns the provisioning error instead of a Handle. This never fires when
+// returns the provisioning error instead of a Handle. If that drain also
+// fails (on the arch-v2 engine, a drain cut short by the shutdown budget
+// returns lifecycle_v2.shutdown_forced, the same error Handle.Stop returns),
+// the error is cerrors.Join(provisioning error, drain error): conduiterr.Get
+// returns the provisioning error's code, and cerrors.ForEach reaches the
+// drain's (#3836). A clean drain adds nothing. This never fires when
 // Options.PipelinesDir is empty: file provisioning is Disabled entirely in
 // that case (see New's doc), not attempted against a possibly-nonexistent
 // path.
@@ -602,18 +607,48 @@ func (e *Engine) Run(ctx context.Context) (*Handle, error) {
 	done := make(chan error, 1)
 	go func() { done <- rt.Run(runCtx) }()
 
+	return awaitReady(cancel, done, rt.Ready, func() error { return rt.ProvisioningErr }, e.cfg.Pipelines.Path)
+}
+
+// awaitReady is the part of Run after the runtime goroutine has started: it
+// waits for the runtime to become ready or to exit, and turns that into Run's
+// result. cancel stops the runtime, done receives Runtime.Run's exit error,
+// ready closes when the runtime has started, and provisioningErr reads
+// Runtime.ProvisioningErr (valid once ready has closed). It is split from Run
+// so the provisioning-failure path can be tested against a runtime whose drain
+// fails, which a real engine only does after a shutdown budget runs out.
+//
+// A provisioning failure returns the provisioning error, coded
+// conduiterr.CodeInvalidArgument (or the code the provisioning error already
+// carries). If the drain that follows it also failed, for example because it
+// was forced (lifecycle_v2.shutdown_forced), the result is
+// cerrors.Join(provisioning error, drain error): conduiterr.Get still returns
+// the provisioning error's code, which is the cause the caller has to act on,
+// and the drain's code is the second element, reachable with cerrors.ForEach
+// (#3836).
+func awaitReady(cancel context.CancelFunc, done chan error, ready <-chan struct{}, provisioningErr func() error, pipelinesPath string) (*Handle, error) {
 	select {
-	case <-rt.Ready:
-		if provErr := rt.ProvisioningErr; provErr != nil {
+	case <-ready:
+		if provErr := provisioningErr(); provErr != nil {
 			// Fix (B1 DX hardening): declare this Run a failure instead of
 			// handing back a Handle that looks healthy over broken file
 			// provisioning. cancel+drain first (Invariant 7's graceful
 			// shutdown), exactly what Handle.Stop would do, since no Handle
 			// is being returned for the caller to Stop later.
 			cancel()
-			<-done
-			wrapped := cerrors.Errorf("conduit: pipeline provisioning failed for pipelines dir %q: %w", e.cfg.Pipelines.Path, provErr)
-			return nil, conduiterr.Wrap(conduiterr.CodeInvalidArgument, wrapped.Error(), wrapped)
+			// Invariant 7: report what the drain did, as Handle.Stop does. A
+			// forced or failed drain is not hidden behind the provisioning
+			// error (#3836); drainResult drops only the context.Canceled
+			// that cancel itself causes.
+			drainErr := drainResult(<-done)
+			wrapped := cerrors.Errorf("conduit: pipeline provisioning failed for pipelines dir %q: %w", pipelinesPath, provErr)
+			runErr := error(conduiterr.Wrap(conduiterr.CodeInvalidArgument, wrapped.Error(), wrapped))
+			if drainErr != nil {
+				// The provisioning error goes first: conduiterr.Get returns
+				// the first coded error in the join.
+				runErr = cerrors.Join(runErr, cerrors.Errorf("conduit: stopping the engine after the provisioning failure: %w", drainErr))
+			}
+			return nil, runErr
 		}
 		return &Handle{cancel: cancel, done: done}, nil
 	case err := <-done:

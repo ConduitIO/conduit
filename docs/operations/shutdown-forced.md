@@ -8,6 +8,12 @@ This is a behavior change (v0.23): before, `conduit run` exited 0 after a forced
 package) got nil from `Handle.Stop`. Now `conduit run` exits 1, and `Handle.Stop` returns an error carrying
 `lifecycle_v2.shutdown_forced` (find it with `conduiterr.Get`). Classic engine shutdown is unchanged.
 
+`Engine.Run` reports it too. When file provisioning fails, `Run` stops the engine it just started and returns the
+provisioning error (`common.invalid_argument`). If that stop was forced, the result is `errors.Join` of the
+provisioning error and the forced-stop error: `conduiterr.Get` returns the provisioning code, the cause to fix first, and
+`cerrors.ForEach` (or `errors.As` on each element of `Unwrap() []error`) reaches `lifecycle_v2.shutdown_forced`. Before
+v0.24 that drain result was discarded (#3836).
+
 Nothing is lost. A forced stop acks nothing: records the destination had not acknowledged stay unacknowledged at the
 source and are delivered again on the next start, the same as after `kill -9`. Expect duplicates at the destination for
 those records.

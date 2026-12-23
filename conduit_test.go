@@ -691,6 +691,10 @@ func TestRun_MalformedPipelinesDir_ReturnsError(t *testing.T) {
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
 	is.Equal(ce.Code, conduiterr.CodeInvalidArgument)
+	// The drain after the failure was clean, so nothing is joined to the
+	// provisioning error: the runtime's own cancellation is not reported as
+	// a failed drain (#3836).
+	is.Equal(err.Error(), ce.Message)
 }
 
 // TestNew_WrappedRegistererWithoutGatherer_Degrades proves the pairing rule is
