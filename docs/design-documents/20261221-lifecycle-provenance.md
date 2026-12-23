@@ -50,16 +50,25 @@ any other.
 ### Part 1: every start is recorded, whatever the plugin answers
 
 `Source.activateConfig` and `Destination.Open` make `LastActiveConfig` durable before the plugin opens whenever it
-differs from the config, not only when an event was delivered:
+differs from the config and the plugin acknowledged the change or the start is the first one, not only when an event
+was delivered:
 
 | Before the start | Plugin answer | `LastActiveConfig` after |
 | --- | --- | --- |
 | none, settings present | "created" handled | config (as before) |
 | none, settings present | `Unimplemented` | config (**new**; was none) |
 | differs from config | "updated" handled | config (as before) |
-| differs from config | `Unimplemented` | config (**new**; was the old one) |
+| differs from config | `Unimplemented` | unchanged, no write (as before; #3818 recorded the config here, #3832 put it back) |
 | none, no settings map | no event | config, with the config's settings set to an empty map as well (**new**; was none) |
 | equal to config | no event | unchanged, no write |
+
+An "updated" answered with `Unimplemented` is not recorded (#3832). Recording it hid the change for good: after a
+plugin downgrade, a config change from A to B and the upgrade back, the upgraded plugin compared B with B and never got
+"updated A to B", so whatever its handler does for that change (for example releasing a slot or publication A named)
+never ran. Keeping A only matters once a start has been recorded, so it cannot bring back "created". A plugin that
+never implements the events gets one `Unimplemented` "updated" per start and opens with the current config as usual
+(`TestSource_NeverLifecyclePlugin_ChangedConfig_StartsEveryTime`). A delete sends "deleted" with A, the config the
+plugin last acknowledged, as it does for any change made since the last start.
 
 A nil `LastActiveConfig.Settings` therefore means "never started" for any connector this version has looked after
 since it was created. A connector with no settings is recorded with an empty map, because nil is the "never
@@ -282,8 +291,10 @@ position and no recorded start. Pending connectors it started are covered above.
 ## Tests
 
 - `pkg/connector/lifecycle_provenance_test.go`: the decision (pending and not pending, confirmed, confirmation of
-  another connector, position backfill, no settings), `Unimplemented` "created" and "updated" recorded for sources and
-  destinations, the stored form of a pending connector as v0.21 to v0.23 resolve it (start refused with
+  another connector, position backfill, no settings), `Unimplemented` "created" recorded and `Unimplemented`
+  "updated" not recorded for sources and destinations, the plugin downgrade, config change and upgrade sequence of
+  #3832 for both, a plugin that never implements the events starting repeatedly after a config change, the stored
+  form of a pending connector as v0.21 to v0.23 resolve it (start refused with
   `config.env_ref_malformed` before "created", plain delete refused, forced delete without "deleted", with and without
   an `env.allow`), the encode/decode round trip, a record whose flag an older version dropped, the key stripped from
   event settings and refused in user settings, a failed first-start write that keeps the connector pending, the
@@ -303,6 +314,8 @@ position and no recorded start. Pending connectors it started are covered above.
   `connector-reserved-setting-refuses-first-start-pending-key` (its strip from event settings and refusal in user
   settings), and the existing `connector-source-lifecycle-config-durable-before-open` and
   `connector-destination-lifecycle-config-durable-before-open`, whose tests now include the `Unimplemented` cases.
+  #3832 adds `connector-source-unimplemented-update-keeps-active-config` and
+  `connector-destination-unimplemented-update-keeps-active-config`.
 
 `tests/upgrade/resume` builds a real older binary, but it drives standalone plugins and has no plugin that answers
 `Unimplemented` or records lifecycle calls, and #3815's binary-level harness is not built yet. The chaos cases

@@ -161,23 +161,36 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 		}
 		last := d.Instance.LastActiveConfig.Settings
 		current := eventSettings(last, d.Instance.Config.Settings)
-		_, err = d.triggerLifecycleEvent(ctx, last, current)
+		var delivered bool
+		delivered, err = d.triggerLifecycleEvent(ctx, last, current)
 		if err != nil {
 			return err
 		}
 
 		if last == nil || !d.isEqual(last, current) {
-			// Invariant 3 (#3813, #3816): the start is durable before the
-			// plugin opens, whether the plugin got the event or answered
-			// Unimplemented, and with no settings at all (recorded as an
-			// empty map), so a crash after the plugin wrote anything, or a
-			// later plugin that implements the events, cannot get "created"
-			// again. A failed write fails Open and the plugin is never
-			// opened. See lifecycle_config.go.
-			// guard: connector-destination-lifecycle-config-durable-before-open tests=^TestDestination_Open_(ActiveConfigDurableBeforePluginOpen|UnimplementedLifecycle_RecordsStart)$
-			err = d.Instance.persistActiveConfig(ctx)
-			if err != nil {
-				return err
+			// Invariant 3 (#3832): see Source.activateConfig. With a
+			// LastActiveConfig the event was "updated", and not delivered
+			// means the plugin answered Unimplemented: the change is not
+			// recorded, so a plugin that implements the events later still
+			// gets "updated" from the config it last acknowledged.
+			// guard: connector-destination-unimplemented-update-keeps-active-config tests=^TestDestination_Open_UnimplementedUpdate_KeepsActiveConfig$
+			if last != nil && !delivered {
+				d.Instance.logger.Info(ctx).
+					Msg("destination connector plugin does not implement lifecycle events; keeping the last active config, " +
+						"so the plugin gets the \"updated\" lifecycle event once it implements them")
+			} else {
+				// Invariant 3 (#3813, #3816): the start is durable before the
+				// plugin opens, whether the plugin got the event or answered
+				// "created" with Unimplemented, and with no settings at all
+				// (recorded as an empty map), so a crash after the plugin
+				// wrote anything, or a later plugin that implements the
+				// events, cannot get "created" again. A failed write fails
+				// Open and the plugin is never opened. See lifecycle_config.go.
+				// guard: connector-destination-lifecycle-config-durable-before-open tests=^TestDestination_Open_(ActiveConfigDurableBeforePluginOpen|UnimplementedLifecycle_RecordsStart)$
+				err = d.Instance.persistActiveConfig(ctx)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
