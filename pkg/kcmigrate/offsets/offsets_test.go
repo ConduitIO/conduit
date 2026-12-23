@@ -33,6 +33,7 @@ import (
 const pgOffset = `{"lsn_proc":24000000,"lsn_commit":23999000,"lsn":24000000,"txId":555,"ts_usec":1760000000000000}`
 
 func offsetsBody(entries ...string) string { return `{"offsets":[` + strings.Join(entries, ",") + `]}` }
+
 func entry(server, off string) string {
 	return `{"partition":{"server":"` + server + `"},"offset":` + off + `}`
 }

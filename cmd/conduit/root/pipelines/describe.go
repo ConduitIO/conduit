@@ -124,7 +124,7 @@ func (c *DescribeCommand) Args(args []string) error {
 		return cerrors.Errorf("too many arguments")
 	}
 
-	c.args.PipelineID = args[0]
+	c.args.PipelineID = args[0] //nolint:gosec // G602 false positive: the len(args) checks above leave exactly one argument
 	return nil
 }
 

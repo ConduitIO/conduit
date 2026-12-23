@@ -165,6 +165,7 @@ func (o *textgenCaller) Call(ctx context.Context, payload string) (string, error
 			{Role: "developer", Content: o.config.DeveloperMessage},
 			{Role: "user", Content: payload},
 		},
+		//nolint:staticcheck // SA1019: maxTokens is a documented processor parameter; dropping it would change user pipelines. maxCompletionTokens is sent alongside.
 		MaxTokens:           o.config.MaxTokens,
 		MaxCompletionTokens: o.config.MaxCompletionTokens,
 		Temperature:         o.config.Temperature,
